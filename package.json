@@ -1,0 +1,21 @@
+{
+  "name": "wox-plugin-luascripts",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Custom Wox commands written in Lua (Node.js runtime, wasmoon Lua 5.4 VM)",
+  "license": "MIT",
+  "main": "index.js",
+  "dependencies": {
+    "@wox-launcher/wox-plugin": "0.0.155",
+    "wasmoon": "^1.16.0"
+  },
+  "devDependencies": {
+    "@vercel/ncc": "^0.45.1",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.3"
+  },
+  "scripts": {
+    "build": "ncc build src/index.ts -o dist-staging",
+    "test": "node tests/harness.mjs"
+  }
+}

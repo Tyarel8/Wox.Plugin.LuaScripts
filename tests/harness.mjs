@@ -1,0 +1,112 @@
+import assert from "node:assert";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { createRequire } from "node:module";
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wox-luascripts-test-"));
+// Hermetic home: plugin data dir derives from homedir() at init time.
+process.env.USERPROFILE = tmpRoot;
+process.env.HOME = tmpRoot;
+const scriptsDir = path.join(tmpRoot, "scripts-src");
+fs.mkdirSync(scriptsDir, { recursive: true });
+fs.writeFileSync(
+  path.join(scriptsDir, "exectest.lua"),
+  `return {
+  name = "exectest",
+  description = "exec probe",
+  global = true,
+  on_query = function(q)
+    local r = wox.exec({ cmd = "node", args = { "-e", "process.stdout.write('ok42')" } })
+    local has_time = os.time() ~= nil and os.time() > 0
+    local year = os.date("%Y")
+    return { { title = "code=" .. r.code .. " out=" .. (r.stdout or "") .. " time=" .. tostring(has_time and year ~= nil), copy = "x" } }
+  end,
+}`,
+);
+
+const calls = { toast: [], copy: [], log: [], changeQuery: [] };
+const fakeApi = {
+  Log: async () => {},
+  GetTranslation: async (_ctx, key) => key,
+  GetSetting: async (_ctx, key) => (key === "scriptsDir" ? scriptsDir : ""),
+  SaveSetting: async () => {},
+  SetSetting: async () => ({ Success: true }),
+  SetSettings: async () => ({ Success: true }),
+  ListSettings: async () => ({ Success: true, Items: [], NextCursor: "" }),
+  GetCacheFolder: async () => path.join(tmpRoot, "cache"),
+  Copy: async (_ctx, params) => { calls.copy.push(params); return { Success: true }; },
+  ShowToastMsg: async (_ctx, opt) => { calls.toast.push(opt); return { Success: true }; },
+  ShowToolbarMsg: async () => {},
+  ClearToolbarMsg: async () => {},
+  PushAttention: async () => {},
+  ChangeQuery: async (_ctx, q) => { calls.changeQuery.push(q); },
+  HideApp: async () => {},
+  ShowApp: async () => {},
+  IsVisible: async () => true,
+  RefreshQuery: async () => {},
+  UpdateResult: async () => {},
+  GetThemeColors: async () => ({ Background: "#000", Text: "#fff", Dark: true }),
+  MatchStrings: async () => ({ Success: true, Matches: [] }),
+  AcquireKeepAlive: async () => ({ Success: true, LeaseID: "lease-1" }),
+  ReleaseKeepAlive: async () => ({ Success: true }),
+  OnSettingChanged: async () => {},
+  RegisterPluginTool: async () => ({ Error: null }),
+  RegisterResultAction: async () => ({ Success: true }),
+  CreateWindow: async () => ({ Success: true, WindowID: "w1" }),
+  WindowShow: async () => ({ Success: true }),
+  WindowHide: async () => ({ Success: true }),
+  WindowClose: async () => ({ Success: true }),
+  WindowSetOptions: async () => ({ Success: true }),
+  WindowContentSet: async () => ({ Success: true }),
+  WindowContentUpdate: async () => ({ Success: true }),
+  WindowContentCommand: async () => ({ Success: true }),
+  WindowGetBounds: async () => ({ Success: true, Bounds: { X: 0, Y: 0, Width: 800, Height: 600 } }),
+  WindowSaveFile: async () => ({ Success: true, Cancelled: true, Path: "" }),
+  UpdatePluginPreview: async () => ({ Success: true }),
+  UpdatePluginPreviewData: async () => ({ Success: true }),
+};
+
+const require2 = createRequire(import.meta.url);
+const bundle = require2(path.resolve("dist/index.js"));
+const plugin = bundle.plugin ?? bundle.default ?? bundle;
+assert.ok(plugin && typeof plugin.init === "function", "plugin export shape");
+
+const ctx = { SessionId: "test-session" };
+const pluginDir = path.resolve("dist");
+// Simulate the host extracting methods as bare references (loses `this`).
+const initFn = plugin.init;
+const queryFn = plugin.query;
+await initFn(ctx, { API: fakeApi, PluginDirectory: pluginDir });
+
+// lua-triggered hi command
+let res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "lua", Command: "", Search: "hi Wox", RawQuery: "lua hi Wox",
+});
+if (res.Results[0]?.Title !== "Hello, Wox!") {
+  console.log("DEBUG first result:", JSON.stringify(res.Results[0], null, 2).slice(0, 1500));
+}
+assert.equal(res.Results[0].Title, "Hello, Wox!", "lua hi title");
+
+// default action (Lua greet) -> toasts
+const def = res.Results[0].Actions.find((a) => a.IsDefault) ?? res.Results[0].Actions[0];
+await def.Action(ctx, {});
+assert.ok(calls.toast.length >= 1, "greet action produced a toast");
+assert.ok(calls.copy.length >= 1, "greet action copied greeting");
+
+// global hi command (no trigger)
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "", Command: "", Search: "hi Wox", RawQuery: "hi Wox",
+});
+assert.ok(res.Results.some((r) => r.Title === "Hello, Wox!"), "global hi result present");
+
+// exec from Lua
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "", Command: "", Search: "exectest", RawQuery: "exectest",
+});
+assert.ok(
+  res.Results.some((r) => String(r.Title).includes("ok42") && String(r.Title).includes("time=true")),
+  `exec+os.time output present, got ${JSON.stringify(res.Results?.[0]?.Title)}`,
+);
+
+console.log("harness: all assertions passed");

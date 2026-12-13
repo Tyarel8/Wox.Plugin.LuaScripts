@@ -1,0 +1,8 @@
+node_modules/
+dist/
+dist-staging/
+target/
+plugin.wasm
+*.wox
+*.zip
+.DS_Store

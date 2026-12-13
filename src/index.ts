@@ -1,0 +1,927 @@
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import type { Plugin } from "@wox-launcher/wox-plugin";
+import {
+  discover,
+  emptyRegistry,
+  findCommand,
+  findGlobalCommand,
+  type Registry,
+} from "./discover";
+import {
+  buildResponse,
+  commandListing,
+  doctorResults,
+  editScriptAction,
+  emptyResult,
+  errorResult,
+  helpResults,
+  newScriptResult,
+  openFolderNative,
+  setupResults,
+  truncate,
+  type BuiltinDeps,
+  type Invocation,
+  type ResultDeps,
+} from "./results";
+import { getSettings, type PluginSettings } from "./settings";
+import { registerTools, payloadToJson } from "./tools";
+import { callInScript, callSnippet, type HostContext, type Mode, type Target } from "./vm";
+import { initAlarms, registerHost, runtime } from "./wox";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+
+const BUILTINS = ["list", "help", "new", "edit", "run", "reload", "doctor", "open"];
+const RESCAN_INTERVAL_MS = 2000;
+const FALLBACK_PLUGIN_ID = "83303aa5-2241-4805-9fb2-beec03f5a76c";
+
+function splitFirst(text: string): [string, string] {
+  const trimmed = text.trimStart();
+  const idx = trimmed.search(/\s/);
+  if (idx < 0) return [trimmed, ""];
+  return [trimmed.slice(0, idx), trimmed.slice(idx).trimStart()];
+}
+
+function wordsOf(text: string): string[] {
+  return text.split(/\s+/).filter(Boolean);
+}
+
+function envToJson(env: unknown): Record<string, unknown> {
+  const e = (env ?? {}) as Record<string, unknown>;
+  const icon = (e.ActiveWindowIcon ?? {}) as Record<string, unknown>;
+  return {
+    active_window_title: e.ActiveWindowTitle ?? "",
+    active_window_pid: e.ActiveWindowPid ?? 0,
+    active_browser_url: e.ActiveBrowserUrl ?? "",
+    active_window_icon: {
+      type: String(icon.ImageType ?? "emoji").toLowerCase(),
+      data: icon.ImageData ?? "",
+    },
+  };
+}
+
+class LuaScriptsPlugin implements Plugin {
+  constructor() {
+    // The Node host may invoke plugin methods as bare function references
+    // (losing `this`); bind the Plugin interface methods up front.
+    this.init = this.init.bind(this);
+    this.query = this.query.bind(this);
+    this.restoreQueryResult = this.restoreQueryResult.bind(this);
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private api: Any = null;
+  private pluginDir = "";
+  private platform = "";
+  private pluginId = FALLBACK_PLUGIN_ID;
+  private registry: Registry = emptyRegistry();
+  private dataDir = "";
+  private cacheDir = "";
+  private tickTimer: NodeJS.Timeout | null = null;
+
+  // -- settings / registry ----------------------------------------------------
+
+  private async getCfg(ctx: unknown): Promise<PluginSettings> {
+    return getSettings(this.api, ctx);
+  }
+
+  private async rescan(ctx: unknown, force = false): Promise<void> {
+    const cfg = await this.getCfg(ctx);
+    const stale = Date.now() - this.registry.scannedAtMs >= RESCAN_INTERVAL_MS;
+    if (
+      !force &&
+      !stale &&
+      this.registry.scriptsDir === cfg.scriptsDir &&
+      this.registry.scannedAtMs > 0
+    ) {
+      return;
+    }
+    this.registry = await discover({
+      api: this.api,
+      ctx,
+      settings: cfg,
+      pluginDir: this.pluginDir,
+      platform: this.platform,
+      dataDir: this.dataDir,
+      cacheDir: this.cacheDir,
+      prev: this.registry.scannedAtMs > 0 ? this.registry : null,
+    });
+  }
+
+  private async ensureRegistry(ctx: unknown): Promise<PluginSettings> {
+    const cfg = await this.getCfg(ctx);
+    await this.rescan(ctx, false);
+    return cfg;
+  }
+
+  private makeHost(
+    ctx: unknown,
+    mode: Mode,
+    source: string,
+    label: string,
+    command: string,
+    envJson: Record<string, unknown> | null,
+  ): HostContext {
+    return {
+      api: this.api,
+      ctx,
+      mode,
+      requireSources: new Map(this.registry.scripts.map((s) => [s.stem, s.source])),
+      label,
+      source,
+      command,
+      envJson,
+      pluginDir: this.pluginDir,
+      platform: this.platform,
+      dataDir: this.dataDir,
+      cacheDir: this.cacheDir,
+    };
+  }
+
+  private budgetFor(cfg: PluginSettings, minMs = 0): number {
+    return Math.max(cfg.maxExecMs, minMs);
+  }
+
+  // -- Lua invocation helpers ---------------------------------------------------
+
+  private async callLua(
+    ctx: unknown,
+    mode: Mode,
+    source: string,
+    label: string,
+    command: string,
+    target: Target,
+    args: unknown[],
+    budgetMs: number,
+    envJson: Record<string, unknown> | null = null,
+  ): Promise<unknown> {
+    const host = this.makeHost(ctx, mode, source, label, command, envJson);
+    runtime.api = this.api;
+    return callInScript(
+      {
+        mode,
+        host,
+        requireSources: host.requireSources,
+        label,
+        source,
+        command,
+        envJson,
+        budgetMs,
+      },
+      (engine, h) => registerHost(engine, h),
+      target,
+      args,
+    );
+  }
+
+  private async runHook(
+    ctx: unknown,
+    source: string,
+    label: string,
+    command: string,
+    hook: string,
+    args: unknown[],
+  ): Promise<unknown> {
+    if (!source || !hook) return null;
+    const cfg = await this.getCfg(ctx);
+    const targets: Target[] = [];
+    if (command) targets.push({ kind: "actionFn", command, field: hook });
+    targets.push({ kind: "global", field: hook });
+    if (command) targets.push({ kind: "commandField", command, field: hook });
+    let lastErr = "";
+    for (const target of targets) {
+      try {
+        return await this.callLua(ctx, "action", source, label, command, target, args, this.budgetFor(cfg, 2000));
+      } catch (e) {
+        lastErr = String(e);
+      }
+    }
+    try {
+      await this.api.Log(ctx, "Warning", `luascripts: hook '${hook}' in ${label} failed: ${lastErr}`);
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  private async toast(ctx: unknown, msg: string): Promise<void> {
+    try {
+      await this.api.ShowToastMsg(ctx, { Message: msg });
+    } catch { /* ignore */ }
+  }
+
+  private async applyEffects(ctx: unknown, value: unknown): Promise<void> {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const o = value as Record<string, unknown>;
+    if (typeof o.toast === "string" && o.toast) await this.toast(ctx, o.toast);
+    if (typeof o.copy === "string") {
+      try { await this.api.Copy(ctx, { type: "text", text: o.copy }); } catch { /* ignore */ }
+    }
+    if (typeof o.open_url === "string" && o.open_url) {
+      await this.openUrlNative(o.open_url);
+    }
+    if (o.refresh === true) {
+      try { await this.api.RefreshQuery(ctx, { PreserveSelectedIndex: true }); } catch { /* ignore */ }
+    }
+    if (typeof o.change_query === "string") {
+      try {
+        await this.api.ChangeQuery(ctx, { QueryType: "input", QueryText: o.change_query });
+      } catch { /* ignore */ }
+    }
+  }
+
+  private async openUrlNative(url: string): Promise<boolean> {
+    const { spawn } = await import("child_process");
+    const platform = process.platform;
+    const cmd = platform === "win32" ? "rundll32" : platform === "darwin" ? "open" : "xdg-open";
+    const args = platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
+    try {
+      const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+      child.unref();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async applyBuiltin(ctx: unknown, builtin: Record<string, unknown>): Promise<void> {
+    if (typeof builtin.copy === "string") {
+      try { await this.api.Copy(ctx, { type: "text", text: builtin.copy }); } catch { /* ignore */ }
+      if (typeof builtin.toast === "string" && builtin.toast) await this.toast(ctx, builtin.toast);
+    }
+    if (typeof builtin.open_url === "string" && builtin.open_url) {
+      await this.openUrlNative(builtin.open_url);
+    }
+    if (typeof builtin.change_query === "string") {
+      try {
+        await this.api.ChangeQuery(ctx, {
+          QueryType: "input",
+          QueryText: builtin.change_query,
+          QueryRefinements: builtin.refinements ?? undefined,
+        });
+      } catch { /* ignore */ }
+    }
+    if (builtin.refresh === true) {
+      try {
+        await this.api.RefreshQuery(ctx, {
+          PreserveSelectedIndex: builtin.preserve !== false,
+        });
+      } catch { /* ignore */ }
+    }
+    if (typeof builtin.toast === "string" && builtin.toast) await this.toast(ctx, builtin.toast);
+    if (builtin.hide === true) {
+      try { await this.api.HideApp(ctx); } catch { /* ignore */ }
+    }
+  }
+
+  private async invokePayload(ctx: unknown, payload: Record<string, unknown>): Promise<void> {
+    if (payload.builtin && typeof payload.builtin === "object") {
+      await this.applyBuiltin(ctx, payload.builtin as Record<string, unknown>);
+    }
+    const actionName = typeof payload.action === "string" ? payload.action : "";
+    if (!actionName) return;
+    const source = typeof payload.source === "string" ? payload.source : "";
+    const label = typeof payload.label === "string" ? payload.label : "script";
+    const command = typeof payload.command === "string" ? payload.command : "";
+    if (!source) {
+      await this.toast(ctx, "LuaScripts: script source unavailable");
+      return;
+    }
+    const ctxTable = {
+      data: payload.data ?? {},
+      form: payload.form ?? {},
+      query: payload.query ?? {},
+      result: payload.result ?? {},
+      env: payload.env ?? {},
+      command,
+      action: actionName,
+      label,
+    };
+    const cfg = await this.getCfg(ctx);
+    const envJson = (payload.env as Record<string, unknown> | undefined) ?? null;
+    try {
+      const out = await this.callLua(
+        ctx, "action", source, label, command,
+        { kind: "actionFn", command, field: actionName },
+        [ctxTable],
+        this.budgetFor(cfg, 2000),
+        envJson,
+      );
+      await this.applyEffects(ctx, out);
+    } catch (err) {
+      const fallback = await this.runHook(ctx, source, label, command, actionName, [ctxTable]);
+      if (fallback !== null && fallback !== undefined) {
+        await this.applyEffects(ctx, fallback);
+      } else {
+        try {
+          await this.api.Log(ctx, "Error", `luascripts: action '${actionName}' in ${label} failed: ${String(err)}`);
+        } catch { /* ignore */ }
+        await this.toast(ctx, `Lua error in ${label}: ${truncate(String(err), 180)}`);
+      }
+    }
+  }
+
+  private resultDeps(): ResultDeps {
+    return {
+      invokePayload: (ctx, payload) => this.invokePayload(ctx, payload),
+      runHook: (ctx, source, label, command, hook, args) =>
+        this.runHook(ctx, source, label, command, hook, args),
+    };
+  }
+
+  private builtinDeps(ctx: unknown): BuiltinDeps {
+    void ctx;
+    return {
+      ...this.resultDeps(),
+      api: this.api,
+      dataDir: this.dataDir,
+      pluginDir: this.pluginDir,
+      onSaved: async () => {
+        this.registry = { ...this.registry, scannedAtMs: 0 };
+      },
+    };
+  }
+
+  // -- querying -------------------------------------------------------------------
+
+  private queryTables(
+    query: Any,
+    commandWord: string,
+    argsStr: string,
+    fullInput: string,
+    trigger: string,
+): { queryJson: Record<string, unknown>; envJson: Record<string, unknown> } {
+    const envJson = envToJson(query.Env);
+    const queryJson: Record<string, unknown> = {
+      id: query.Id ?? "",
+      session_id: query.SessionId ?? "",
+      type: query.Type ?? "input",
+      query_type: query.Type ?? "input",
+      raw_query: query.RawQuery ?? "",
+      trigger_keyword: trigger,
+      command: commandWord,
+      search: argsStr,
+      input: fullInput,
+      args: wordsOf(argsStr),
+      refinements: query.Refinements ?? {},
+      context_data: query.ContextData ?? {},
+      selection: {
+        type: query.Selection?.Type ?? "",
+        text: query.Selection?.Text ?? "",
+        file_paths: query.Selection?.FilePaths ?? [],
+      },
+      env: envJson,
+    };
+    return { queryJson, envJson };
+  }
+
+  private async runCommand(
+    ctx: unknown,
+    cfg: PluginSettings,
+    query: Any,
+    commandWord: string,
+    argsStr: string,
+    fullInput: string,
+    trigger: string,
+    meta: { name: string },
+    script: { source: string; stem: string; id: string },
+  ): Promise<Any> {
+    const { queryJson, envJson } = this.queryTables(query, commandWord, argsStr, fullInput, trigger);
+    const inv: Invocation = {
+      source: script.source,
+      label: script.stem,
+      scriptId: script.id,
+      command: meta.name,
+      queryJson,
+      envJson,
+      boostScore: 1_000_000,
+    };
+    try {
+      const out = await this.callLua(
+        ctx, "query", script.source, script.stem, meta.name,
+        { kind: "commandField", command: meta.name, field: "on_query", attachQueryMt: true },
+        [queryJson],
+        this.budgetFor(cfg),
+        envJson,
+      );
+      return buildResponse(this.resultDeps(), inv, out);
+    } catch (e) {
+      return { Results: [errorResult(`Lua error in ${script.stem}.lua`, String(e), this.api, ctx)] };
+    }
+  }
+
+  private async runSnippet(
+    ctx: unknown,
+    cfg: PluginSettings,
+    query: Any,
+    code: string,
+  ): Promise<Any> {
+    const { queryJson, envJson } = this.queryTables(query, "run", code, code, "lua");
+    const inv: Invocation = {
+      source: code,
+      label: "snippet",
+      scriptId: "",
+      command: "run",
+      queryJson,
+      envJson,
+      boostScore: 0,
+    };
+    try {
+      const host = this.makeHost(ctx, "query", code, "snippet", "run", envJson);
+      runtime.api = this.api;
+      const out = await callSnippet(
+        {
+          mode: "query",
+          host,
+          requireSources: host.requireSources,
+          label: "snippet",
+          source: code,
+          command: "run",
+          envJson,
+          budgetMs: this.budgetFor(cfg),
+        },
+        (engine, h) => registerHost(engine, h),
+        [queryJson],
+      );
+      return buildResponse(this.resultDeps(), inv, out);
+    } catch (e) {
+      return { Results: [errorResult("Lua snippet error", String(e), this.api, ctx)] };
+    }
+  }
+
+  private async builtin(
+    ctx: unknown,
+    cfg: PluginSettings,
+    query: Any,
+    name: string,
+    rest: string,
+  ): Promise<Any> {
+    const deps = this.builtinDeps(ctx);
+    switch (name) {
+      case "list":
+        return { Results: commandListing(deps, cfg, this.registry, wordsOf(rest)) };
+      case "help":
+        return { Results: helpResults(deps) };
+      case "doctor":
+        return {
+          Results: doctorResults(deps, cfg, this.registry, this.platform, this.pluginDir),
+        };
+      case "new": {
+        const initial = rest.trim() ? splitFirst(rest)[0] : "mycommand";
+        return { Results: [newScriptResult(deps, initial)] };
+      }
+      case "edit": {
+        const target = splitFirst(rest)[0];
+        const byStem = this.registry.scripts.find(
+          (s) => s.stem === target.replace(/\.lua$/i, ""),
+        );
+        const found = byStem ?? findCommand(this.registry, target)?.script;
+        if (!found) {
+          return { Results: commandListing(deps, cfg, this.registry, wordsOf(rest)) };
+        }
+        if (found.id.startsWith("data:")) {
+          const edit = editScriptAction(deps, found);
+          return {
+            Results: [
+              {
+                Title: `Edit ${found.stem}.lua`,
+                SubTitle: "Opens the in-Wox editor form",
+                Icon: { ImageType: "emoji", ImageData: "🌙" },
+                Actions: [{ ...edit, IsDefault: true }],
+              },
+            ],
+          };
+        }
+        const dir = cfg.scriptsDir;
+        return {
+          Results: [
+            {
+              Title: `${found.stem}.lua is read-only here`,
+              SubTitle: `Edit it in your editor: ${found.path}`,
+              Icon: { ImageType: "emoji", ImageData: "📁" },
+              Actions: [
+                {
+                  Id: "open_folder",
+                  Type: "execute",
+                  Name: "Open scripts folder",
+                  IsDefault: true,
+                  Action: async () => { openFolderNative(dir); },
+                },
+              ],
+            },
+          ],
+        };
+      }
+      case "run": {
+        const code = rest.trim();
+        if (!code) {
+          return {
+            Results: [
+              emptyResult("Type Lua code after `run`", 'lua run return { { title = "hi" } }', "🌙"),
+            ],
+          };
+        }
+        return this.runSnippet(ctx, cfg, query, code);
+      }
+      case "reload": {
+        await this.rescan(ctx, true);
+        const items: Any[] = [
+          {
+            Title: `Reloaded: ${this.registry.scripts.length} script(s), ${this.registry.commands.length} command(s), ${this.registry.errors.length} error(s)`,
+            SubTitle: "Same listing as `lua list`",
+            Icon: { ImageType: "emoji", ImageData: "🔄" },
+          },
+        ];
+        items.push(...commandListing(deps, cfg, this.registry, []));
+        return { Results: items.slice(0, cfg.maxResults + 1) };
+      }
+      case "open": {
+        if (!cfg.scriptsDir) {
+          return {
+            Results: [
+              emptyResult(
+                "No scripts folder configured",
+                "Set *Scripts folder* in the plugin settings to a folder of .lua files",
+                "📁",
+              ),
+            ],
+          };
+        }
+        openFolderNative(cfg.scriptsDir);
+        return {
+          Results: [
+            {
+              Title: `Opened ${cfg.scriptsDir}`,
+              Icon: { ImageType: "emoji", ImageData: "📁" },
+            },
+          ],
+        };
+      }
+      default:
+        return { Results: commandListing(deps, cfg, this.registry, wordsOf(rest)) };
+    }
+  }
+
+  // -- Plugin interface -----------------------------------------------------------
+
+  async init(ctx: unknown, params: Any): Promise<void> {
+    this.api = params.API;
+    this.pluginDir = params.PluginDirectory ?? "";
+    this.platform =
+      process.platform === "win32" ? "windows" : process.platform === "darwin" ? "darwin" : "linux";
+    try {
+      const manifest = JSON.parse(
+        fs.readFileSync(path.join(this.pluginDir, "plugin.json"), "utf-8"),
+      ) as { Id?: string };
+      if (manifest.Id) this.pluginId = manifest.Id;
+    } catch { /* keep fallback id */ }
+    this.dataDir = path.join(
+      os.homedir(), ".wox", "wox-user", "plugin-data", this.pluginId,
+    );
+    try {
+      this.cacheDir = (await this.api.GetCacheFolder(ctx)) || path.join(this.dataDir, "cache");
+    } catch {
+      this.cacheDir = path.join(os.homedir(), ".wox", "cache", "plugins", this.pluginId);
+    }
+    runtime.api = this.api;
+    runtime.pluginDir = this.pluginDir;
+    runtime.platform = this.platform;
+    runtime.dataDir = this.dataDir;
+    runtime.cacheDir = this.cacheDir;
+    runtime.runHook = (source, label, command, hook, args, hctx) =>
+      this.runHook(hctx, source, label, command, hook, args);
+
+    await this.rescan(ctx, true);
+    try {
+      await this.api.Log(
+        ctx,
+        "Info",
+        `luascripts initialized: ${this.registry.scripts.length} script(s), ${this.registry.commands.length} command(s), ${this.registry.errors.length} error(s)`,
+      );
+    } catch { /* ignore */ }
+
+    await registerTools(this.api, ctx, {
+      listCommands: (q) => {
+        const needle = q.toLowerCase();
+        return this.registry.commands
+          .filter(
+            (c) =>
+              !needle ||
+              c.name.toLowerCase().includes(needle) ||
+              c.aliases.some((a) => a.toLowerCase().includes(needle)) ||
+              c.description.toLowerCase().includes(needle),
+          )
+          .map((c) => ({
+            name: c.name,
+            aliases: c.aliases,
+            description: c.description,
+            global: c.global,
+            script: c.scriptLabel,
+            has_on_tool: c.hasOnTool,
+          }));
+      },
+      runCommandTool: async (command, input) => {
+        await this.ensureRegistry(ctx);
+        const found = findCommand(this.registry, command);
+        if (!found) throw new Error(`COMMAND_NOT_FOUND: no Lua command named '${command}'`);
+        if (!found.meta.hasOnTool) {
+          throw new Error(`NO_TOOL_HOOK: command '${command}' does not define on_tool(input)`);
+        }
+        return this.callLua(
+          ctx, "tool", found.script.source, found.meta.scriptLabel, found.meta.name,
+          { kind: "commandField", command: found.meta.name, field: "on_tool" },
+          [input],
+          30_000,
+        );
+      },
+      runSnippetTool: async (code, input) => {
+        const cfg = await this.getCfg(ctx);
+        if (!cfg.allowSnippetTool) throw new Error("SNIPPET_DISABLED: snippet tool is disabled in settings");
+        await this.ensureRegistry(ctx);
+        const host = this.makeHost(ctx, "tool", code, "snippet", "", null);
+        runtime.api = this.api;
+        return callSnippet(
+          {
+            mode: "tool",
+            host,
+            requireSources: host.requireSources,
+            label: "snippet",
+            source: code,
+            command: "",
+            envJson: null,
+            budgetMs: 30_000,
+          },
+          (engine, h) => registerHost(engine, h),
+          [input],
+        );
+      },
+    });
+
+    // Cross-plugin result action (form: choose script + args).
+    try {
+      if (typeof this.api.RegisterResultAction === "function") {
+        await this.api.RegisterResultAction(ctx, {
+          Action: {
+            Id: "lua_result_action",
+            Type: "form",
+            Name: "Run Lua script…",
+            SearchAliases: ["lua"],
+            Icon: { ImageType: "emoji", ImageData: "🌙" },
+            PreventHideAfterAction: true,
+            Matcher: { Types: ["text", "url", "file", "directory", "files", "image"] },
+            Form: [
+              { Type: "textbox", Value: { Key: "script", Label: "Script command", DefaultValue: "", MaxLines: 1 } },
+              { Type: "textbox", Value: { Key: "args", Label: "Args", DefaultValue: "", MaxLines: 1 } },
+            ],
+          },
+          OnSubmit: async (actx: unknown, subject: Any) => {
+            await this.handleResultFormAction(actx, subject);
+          },
+        });
+      }
+    } catch { /* best-effort */ }
+
+    try {
+      await this.api.OnSettingChanged(ctx, () => {
+        this.registry = { ...this.registry, scannedAtMs: 0 };
+      });
+    } catch { /* ignore */ }
+
+    initAlarms((alarm) => {
+      void this.dispatchAlarm(ctx, alarm);
+    });
+
+    this.tickTimer = setInterval(() => {
+      void this.runTick(ctx);
+    }, 60_000);
+    this.tickTimer.unref?.();
+  }
+
+  private async runTick(ctx: unknown): Promise<void> {
+    try {
+      const cfg = await this.getCfg(ctx);
+      if (!cfg.enableTick) return;
+      await this.rescan(ctx, false);
+      for (const script of this.registry.scripts) {
+        const hooks = this.registry.globalHooks.get(script.stem) ?? [];
+        if (hooks.includes("on_tick")) {
+          await this.callLua(ctx, "scheduled", script.source, script.stem, "",
+            { kind: "global", field: "on_tick" }, [], this.budgetFor(cfg, 10_000))
+            .catch(() => undefined);
+          continue;
+        }
+        for (const meta of this.registry.commands.filter(
+          (c) => c.scriptId === script.id && c.hasOnTick,
+        )) {
+          await this.callLua(ctx, "scheduled", script.source, script.stem, meta.name,
+            { kind: "commandField", command: meta.name, field: "on_tick" }, [], this.budgetFor(cfg, 10_000))
+            .catch(() => undefined);
+        }
+      }
+    } catch { /* tick errors are swallowed */ }
+  }
+
+  private async dispatchAlarm(
+    ctx: unknown,
+    alarm: { name: string; scheduled_at: number; period_ms: number; data: string; missed: boolean },
+  ): Promise<void> {
+    let parsed: Any = {};
+    try { parsed = JSON.parse(alarm.data); } catch { /* ignore */ }
+    const label = String(parsed.script ?? "");
+    const command = String(parsed.command ?? "");
+    const script =
+      this.registry.scripts.find((s) => s.stem === label) ??
+      this.registry.scripts.find((s) => s.id === label);
+    if (!script) return;
+    const cfg = await this.getCfg(ctx);
+    const alarmJson = {
+      name: alarm.name,
+      scheduled_at: alarm.scheduled_at,
+      period_ms: alarm.period_ms,
+      data: parsed.payload ?? null,
+      missed: alarm.missed,
+      script: label,
+      command,
+    };
+    const targets: Target[] = command
+      ? [
+          { kind: "commandField", command, field: "on_alarm" },
+          { kind: "global", field: "on_alarm" },
+        ]
+      : [{ kind: "global", field: "on_alarm" }];
+    for (const target of targets) {
+      try {
+        await this.callLua(ctx, "alarm", script.source, script.stem, command, target, [alarmJson], this.budgetFor(cfg));
+        break;
+      } catch { /* try next */ }
+    }
+  }
+
+  private async handleResultFormAction(ctx: unknown, subject: Any): Promise<void> {
+    await this.ensureRegistry(ctx);
+    const payload = payloadToJson(subject);
+    const values: Record<string, string> = subject?.Values ?? {};
+    const scriptName = String(values.script ?? "").trim();
+    const formJson = values;
+
+    const candidates: Array<{ source: string; label: string; command: string }> = [];
+    if (!scriptName) {
+      for (const meta of this.registry.commands) {
+        const script = this.registry.scripts.find((s) => s.id === meta.scriptId);
+        if (script) candidates.push({ source: script.source, label: meta.scriptLabel, command: meta.name });
+      }
+      for (const script of this.registry.scripts) {
+        if ((this.registry.globalHooks.get(script.stem) ?? []).includes("on_result_action")) {
+          candidates.push({ source: script.source, label: script.stem, command: "" });
+        }
+      }
+    } else {
+      const found = findCommand(this.registry, scriptName);
+      if (found) {
+        candidates.push({ source: found.script.source, label: found.meta.scriptLabel, command: found.meta.name });
+      } else {
+        const script = this.registry.scripts.find(
+          (s) => s.stem === scriptName.replace(/\.lua$/i, ""),
+        );
+        if (script) candidates.push({ source: script.source, label: script.stem, command: "" });
+      }
+    }
+    if (!candidates.length) {
+      await this.toast(ctx, `LuaScripts: no script named '${values.script ?? ""}' found`);
+      return;
+    }
+    const cfg = await this.getCfg(ctx);
+    let lastErr = "";
+    for (const cand of candidates) {
+      const targets: Target[] = cand.command
+        ? [
+            { kind: "commandField", command: cand.command, field: "on_result_action" },
+            { kind: "global", field: "on_result_action" },
+          ]
+        : [{ kind: "global", field: "on_result_action" }];
+      for (const target of targets) {
+        try {
+          const out = await this.callLua(
+            ctx, "resultAction", cand.source, cand.label, cand.command, target,
+            [payload, formJson],
+            this.budgetFor(cfg, 30_000),
+          );
+          await this.applyEffects(ctx, out);
+          return;
+        } catch (e) {
+          lastErr = String(e);
+        }
+      }
+    }
+    await this.toast(ctx, `LuaScripts: on_result_action failed${lastErr ? `: ${lastErr}` : ""}`);
+  }
+
+  async query(ctx: unknown, query: Any): Promise<Any> {
+    const cfg = await this.getCfg(ctx);
+    const trigger = String(query.TriggerKeyword ?? "").trim();
+    const isGlobal = trigger === "" || trigger === "*";
+    if (isGlobal && !cfg.enableGlobal) return { Results: [] };
+
+    await this.rescan(ctx, false);
+
+    const isSelection = query.Type === "selection";
+    const textAll =
+      isSelection && !String(query.Search ?? "").trim()
+        ? String(query.Selection?.Text ?? "")
+        : String(query.Search ?? "");
+
+    if (isGlobal && !isSelection) {
+      const [word, rest] = splitFirst(textAll);
+      if (!word) return { Results: [] };
+      const found = findGlobalCommand(this.registry, word);
+      if (found && found.meta.hasOnQuery) {
+        return this.runCommand(ctx, cfg, query, word, rest, textAll, "*", found.meta, found.script);
+      }
+      return { Results: [] };
+    }
+
+    const staticCommand = String(query.Command ?? "");
+    if (BUILTINS.includes(staticCommand)) {
+      return this.builtin(ctx, cfg, query, staticCommand, textAll);
+    }
+
+    const [word, rest] = splitFirst(textAll);
+    if (word) {
+      const found = findCommand(this.registry, word);
+      if (found && found.meta.hasOnQuery) {
+        const triggerName = isGlobal ? "*" : trigger;
+        return this.runCommand(ctx, cfg, query, word, rest, textAll, triggerName, found.meta, found.script);
+      }
+      if (BUILTINS.includes(word)) {
+        return this.builtin(ctx, cfg, query, word, rest);
+      }
+    }
+    return {
+      Results: commandListing(this.builtinDeps(ctx), cfg, this.registry, wordsOf(textAll)),
+    };
+  }
+
+  async restoreQueryResult(ctx: unknown, request: Any): Promise<Any | null> {
+    const cfg = await this.getCfg(ctx);
+    await this.rescan(ctx, false);
+    const data: Record<string, string> = request?.Data ?? {};
+    const scriptId = data.script_id ?? "";
+    const command = data.command ?? "";
+    const identity = data.identity && data.identity !== "" ? data.identity : String(request?.IdentityKey ?? "");
+    const script = this.registry.scripts.find((s) => s.id === scriptId);
+    if (!script) return null;
+    const meta = this.registry.commands.find((c) => c.name === command);
+    const envJson = envToJson(request?.Env);
+    let queryJson: Record<string, unknown> = {};
+    try {
+      queryJson = data.q ? (JSON.parse(data.q) as Record<string, unknown>) : {};
+    } catch { /* ignore */ }
+    const inv: Invocation = {
+      source: script.source,
+      label: script.stem,
+      scriptId: script.id,
+      command,
+      queryJson,
+      envJson,
+      boostScore: 0,
+    };
+    if (meta?.hasOnRestore) {
+      const reqJson = {
+        identity_key: identity,
+        title: request?.Title ?? "",
+        sub_title: request?.SubTitle ?? "",
+        data,
+        env: envJson,
+      };
+      try {
+        const out = await this.callLua(
+          ctx, "restore", script.source, script.stem, command,
+          { kind: "commandField", command, field: "on_restore" },
+          [reqJson],
+          this.budgetFor(cfg),
+          envJson,
+        );
+        const response = buildResponse(this.resultDeps(), inv, out);
+        return response.Results?.[0] ?? null;
+      } catch { /* fall through to on_query rerun */ }
+    }
+    if (meta?.hasOnQuery) {
+      try {
+        const out = await this.callLua(
+          ctx, "restore", script.source, script.stem, command,
+          { kind: "commandField", command, field: "on_query" },
+          [queryJson],
+          this.budgetFor(cfg),
+          envJson,
+        );
+        const response = buildResponse(this.resultDeps(), inv, out);
+        for (const r of response.Results ?? []) {
+          if (r.IdentityKey === identity || r.Title === request?.Title) return r;
+        }
+      } catch { /* return null below */ }
+    }
+    return null;
+  }
+}
+
+export const plugin = new LuaScriptsPlugin();

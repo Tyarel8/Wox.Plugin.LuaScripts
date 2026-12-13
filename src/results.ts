@@ -1,0 +1,999 @@
+import * as fs from "fs";
+import * as path from "path";
+import { spawn } from "child_process";
+import type { CommandMeta, DiscoveredScript, Registry } from "./discover";
+import { visibleInListing } from "./discover";
+import type { PluginSettings } from "./settings";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+
+export interface Invocation {
+  source: string;
+  label: string;
+  scriptId: string;
+  command: string;
+  queryJson: Record<string, unknown>;
+  envJson: Record<string, unknown>;
+  boostScore: number;
+}
+
+export interface ResultDeps {
+  invokePayload: (ctx: unknown, payload: Record<string, unknown>) => Promise<void>;
+  runHook: (
+    ctx: unknown,
+    source: string,
+    label: string,
+    command: string,
+    hook: string,
+    args: unknown[],
+  ) => Promise<unknown>;
+}
+
+export function truncate(s: string, max: number): string {
+  const chars = [...s];
+  return chars.length <= max ? s : `${chars.slice(0, max - 1).join("")}…`;
+}
+
+function jstr(v: Any, k: string): string {
+  const x = v?.[k];
+  return typeof x === "string" ? x : "";
+}
+function joptStr(v: Any, k: string): string | undefined {
+  const x = v?.[k];
+  return typeof x === "string" ? x : undefined;
+}
+function jbool(v: Any, k: string, def = false): boolean {
+  return typeof v?.[k] === "boolean" ? v[k] : def;
+}
+
+export function imageFromSpec(v: unknown): Any | undefined {
+  if (typeof v === "string") {
+    if (!v) return undefined;
+    const prefix = (p: string, t: string) =>
+      v.startsWith(p) ? { ImageType: t, ImageData: v.slice(p.length) } : undefined;
+    return (
+      prefix("emoji:", "emoji") ??
+      prefix("url:", "url") ??
+      prefix("svg:", "svg") ??
+      prefix("absolute:", "absolute") ??
+      prefix("relative:", "relative") ??
+      prefix("theme:", "theme") ??
+      prefix("base64:", "base64") ??
+      prefix("fileicon:", "fileicon") ??
+      prefix("filetypeicon:", "filetypeicon") ?? { ImageType: "emoji", ImageData: v }
+    );
+  }
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    const o = v as Record<string, unknown>;
+    const ty = jstr(o, "type");
+    const data =
+      joptStr(o, "data") ?? joptStr(o, "emoji") ?? joptStr(o, "url") ??
+      joptStr(o, "svg") ?? joptStr(o, "path") ?? "";
+    if (!data && !ty) return undefined;
+    const known = ["emoji", "url", "svg", "absolute", "relative", "theme", "base64", "fileicon", "filetypeicon"];
+    return { ImageType: known.includes(ty) ? ty : "emoji", ImageData: data };
+  }
+  return undefined;
+}
+
+export function previewFromSpec(v: unknown): Any | undefined {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const o = v as Record<string, unknown>;
+  const ty = jstr(o, "type");
+  const data =
+    joptStr(o, "data") ?? joptStr(o, "text") ?? joptStr(o, "content") ??
+    joptStr(o, "url") ?? joptStr(o, "path") ?? "";
+  const typeMap: Record<string, string> = {
+    text: "text", markdown: "markdown", image: "image", url: "url",
+    file: "file", remote: "url", terminal: "text", webview: "webview",
+    woxview: "woxview", list: "list",
+  };
+  const previewType = typeMap[ty] ?? "text";
+  const preview: Any = {
+    PreviewType: previewType,
+    PreviewData: data,
+  };
+  if (previewType === "woxview") {
+    const id = jstr(o, "id");
+    if (!id) return undefined;
+    preview.WoxViewID = id;
+  }
+  if (Array.isArray(o.tags)) {
+    preview.PreviewTags = (o.tags as unknown[]).map((t) =>
+      typeof t === "string"
+        ? { Label: t, Tooltip: "" }
+        : { Label: jstr(t, "label"), Tooltip: jstr(t, "tooltip") },
+    );
+  }
+  if (o.properties && typeof o.properties === "object") {
+    preview.PreviewProperties = o.properties;
+  }
+  if (o.overlay !== undefined) {
+    const img = imageFromSpec(o.overlay);
+    if (img) preview.PreviewOverlayData = JSON.stringify(img);
+  }
+  const scroll = joptStr(o, "scroll_position") ?? joptStr(o, "scroll");
+  if (scroll) preview.ScrollPosition = scroll;
+  return preview;
+}
+
+export function formFields(specs: unknown[]): Any[] {
+  return specs.map((f) => {
+    const o = f as Record<string, unknown>;
+    const key = jstr(o, "key") || jstr(o, "id") || jstr(o, "name");
+    const label = jstr(o, "label") || jstr(o, "title");
+    const tooltip = jstr(o, "tooltip");
+    const def = joptStr(o, "default") ?? joptStr(o, "default_value") ?? joptStr(o, "value") ?? "";
+    const ty = jstr(o, "type");
+    const numOr = (v: unknown, d: number) => (typeof v === "number" ? v : d);
+    if (ty === "select") {
+      const options = Array.isArray(o.options)
+        ? (o.options as unknown[]).map((op) =>
+            typeof op === "string"
+              ? { Label: op, Value: op }
+              : { Label: jstr(op, "label"), Value: jstr(op, "value") },
+          )
+        : [];
+      return {
+        Type: "select",
+        Value: {
+          Key: key, Label: label, DefaultValue: def,
+          IsMulti: jbool(o, "is_multi"), Options: options, Validators: [],
+        },
+      };
+    }
+    if (ty === "checkbox") {
+      return {
+        Type: "checkbox",
+        Value: { Key: key, Label: label, DefaultValue: def === "true" ? "true" : "false" },
+      };
+    }
+    if (ty === "password") {
+      return { Type: "password", Value: { Key: key, Label: label, DefaultValue: def, MaxLines: 1 } };
+    }
+    const value: Record<string, unknown> = {
+      Key: key, Label: label, DefaultValue: def, MaxLines: numOr(o.max_lines, 1),
+    };
+    if (tooltip) value.Tooltip = tooltip;
+    return { Type: "textbox", Value: value };
+  });
+}
+
+function dataStringMap(v: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      out[k] =
+        typeof val === "string" ? val
+        : typeof val === "number" || typeof val === "boolean" ? String(val)
+        : val === null ? "" : JSON.stringify(val);
+    }
+  }
+  return out;
+}
+
+function builtinFromActionSpec(spec: Record<string, unknown>): Record<string, unknown> | undefined {
+  const copy = joptStr(spec, "copy");
+  if (copy !== undefined) {
+    const b: Record<string, unknown> = { copy };
+    const t = joptStr(spec, "toast");
+    if (t !== undefined) b.toast = t;
+    return b;
+  }
+  const url = joptStr(spec, "open_url") ?? joptStr(spec, "url");
+  if (url !== undefined) return { open_url: url };
+  const q = joptStr(spec, "change_query") ?? joptStr(spec, "query");
+  if (q !== undefined) {
+    const b: Record<string, unknown> = { change_query: q };
+    if (spec.refinements !== undefined) b.refinements = spec.refinements;
+    return b;
+  }
+  if (jbool(spec, "refresh")) return { refresh: true, preserve: jbool(spec, "preserve", true) };
+  const toast = joptStr(spec, "toast");
+  if (toast !== undefined) return { toast };
+  return undefined;
+}
+
+function buildAction(
+  deps: ResultDeps,
+  inv: Invocation,
+  resultData: Record<string, string>,
+  resultTitle: string,
+  resultSubtitle: string,
+  resultId: string,
+  spec: Record<string, unknown>,
+  idx: number,
+): Any | undefined {
+  const name = joptStr(spec, "name") ?? joptStr(spec, "title") ?? joptStr(spec, "label");
+  if (!name || !name.trim()) return undefined;
+  const fnName =
+    joptStr(spec, "action") ?? joptStr(spec, "run") ?? joptStr(spec, "fn") ?? joptStr(spec, "hook");
+
+  const payload: Record<string, unknown> = {
+    source: inv.source,
+    label: inv.label,
+    script_id: inv.scriptId,
+    command: inv.command,
+    data: resultData,
+    query: inv.queryJson,
+    result: { title: resultTitle, subtitle: resultSubtitle, id: resultId },
+    env: inv.envJson,
+  };
+  const builtin = builtinFromActionSpec(spec);
+  if (builtin) payload.builtin = builtin;
+  else if (!fnName) payload.builtin = { copy: resultTitle };
+  if (fnName) payload.action = fnName;
+
+  const id =
+    joptStr(spec, "id") ?? `act-${idx}-${fnName ?? "builtin"}`;
+  const icon = spec.icon !== undefined ? imageFromSpec(spec.icon) : undefined;
+  const searchAliases = Array.isArray(spec.search_aliases)
+    ? (spec.search_aliases as unknown[]).filter((x): x is string => typeof x === "string")
+    : undefined;
+  const isDefault = jbool(spec, "default") || jbool(spec, "is_default");
+  const hotkey = joptStr(spec, "hotkey");
+
+  const formSpecsRaw = Array.isArray(spec.form) ? spec.form : Array.isArray(spec.fields) ? spec.fields : [];
+  const wantForm = formSpecsRaw.length > 0 || spec.form === true;
+
+  if (wantForm) {
+    const fields = formSpecsRaw.length
+      ? formFields(formSpecsRaw)
+      : formFields([{ key: "input", label: "Input", max_lines: 3 }]);
+    return {
+      Id: id,
+      Type: "form",
+      Name: name,
+      Icon: icon,
+      IsDefault: isDefault,
+      PreventHideAfterAction: jbool(spec, "prevent_hide", true),
+      Hotkey: hotkey,
+      SearchAliases: searchAliases,
+      Form: fields,
+      OnSubmit: async (ctx: unknown, formCtx: Any) => {
+        const p = { ...payload, form: formCtx?.Values ?? {} };
+        await deps.invokePayload(ctx, p);
+      },
+    };
+  }
+  return {
+    Id: id,
+    Type: "execute",
+    Name: name,
+    Icon: icon,
+    IsDefault: isDefault,
+    PreventHideAfterAction: jbool(spec, "prevent_hide", false),
+    Hotkey: hotkey,
+    SearchAliases: searchAliases,
+    ContextData: resultData,
+    Action: async (ctx: unknown) => {
+      await deps.invokePayload(ctx, payload);
+    },
+  };
+}
+
+function tailsFromSpec(spec: Record<string, unknown>): Any[] {
+  if (!Array.isArray(spec.tails)) return [];
+  const out: Any[] = [];
+  for (const t of spec.tails as unknown[]) {
+    if (typeof t === "string") {
+      out.push({ Type: "text", Text: t });
+    } else if (t && typeof t === "object") {
+      const o = t as Record<string, unknown>;
+      const img = o.image !== undefined ? imageFromSpec(o.image) : undefined;
+      if (img) {
+        const tail: Any = { Type: "image", Image: img };
+        if (typeof o.width === "number") tail.ImageWidth = o.width;
+        if (typeof o.height === "number") tail.ImageHeight = o.height;
+        if (typeof o.tooltip === "string") tail.Tooltip = o.tooltip;
+        out.push(tail);
+      } else {
+        const text = joptStr(o, "text") ?? joptStr(o, "title") ?? joptStr(o, "label") ?? "";
+        if (text) out.push({ Type: "text", Text: text });
+      }
+    }
+  }
+  return out;
+}
+
+export function resultFromSpec(
+  deps: ResultDeps,
+  inv: Invocation,
+  spec: Record<string, unknown>,
+  idx: number,
+): Any | undefined {
+  const title = joptStr(spec, "title") ?? joptStr(spec, "text") ?? joptStr(spec, "name");
+  if (!title) return undefined;
+  const subtitle =
+    joptStr(spec, "subtitle") ?? joptStr(spec, "sub_title") ?? joptStr(spec, "description") ?? "";
+  const id = joptStr(spec, "id") ?? `lua:${inv.label}:${inv.command}:${idx}`;
+  const identityKey =
+    joptStr(spec, "identity_key") ??
+    joptStr(spec, "identity") ??
+    `lua:${inv.label}:${inv.command}:${id}`;
+  const resultData = dataStringMap(spec.data ?? spec.context_data);
+
+  const actions: Any[] = [];
+  if (Array.isArray(spec.actions)) {
+    (spec.actions as unknown[]).forEach((aspec, i) => {
+      if (aspec && typeof aspec === "object") {
+        const a = buildAction(deps, inv, resultData, title, subtitle, id, aspec as Record<string, unknown>, i);
+        if (a) actions.push(a);
+      }
+    });
+  }
+  if (actions.length === 0) {
+    const isUrl = typeof spec.url === "string";
+    const payload: Record<string, unknown> = isUrl
+      ? { builtin: { open_url: spec.url } }
+      : { builtin: { copy: joptStr(spec, "copy") ?? title } };
+    actions.push({
+      Id: isUrl ? "open" : "copy",
+      Type: "execute",
+      Name: isUrl ? "Open" : "Copy",
+      IsDefault: true,
+      Action: async (ctx: unknown) => {
+        await deps.invokePayload(ctx, payload);
+      },
+    });
+  } else if (!actions.some((a) => a.IsDefault)) {
+    actions[0] = { ...actions[0], IsDefault: true };
+  }
+
+  const result: Any = {
+    Id: id,
+    Title: title,
+    SubTitle: subtitle,
+    Icon: imageFromSpec(spec.icon) ?? { ImageType: "emoji", ImageData: "🌙" },
+    IconShowContainer: jbool(spec, "icon_show_container"),
+    Score: typeof spec.score === "number" ? spec.score : 0,
+    IdentityKey: identityKey,
+    Actions: actions,
+    Tails: tailsFromSpec(spec),
+    ContextData: resultData,
+  };
+  if (typeof spec.group === "string" && spec.group) {
+    result.Group = spec.group;
+    result.GroupScore = typeof spec.group_score === "number" ? spec.group_score : 0;
+  } else if (spec.group && typeof spec.group === "object") {
+    const g = spec.group as Record<string, unknown>;
+    const gname = jstr(g, "name") || jstr(g, "title");
+    if (gname) {
+      result.Group = gname;
+      result.GroupScore = typeof g.score === "number" ? g.score : 0;
+    }
+  }
+  if (spec.preview && typeof spec.preview === "object") {
+    const p = previewFromSpec(spec.preview);
+    if (p) {
+      if (p.PreviewType === "woxview") {
+        const inv2 = inv;
+        p.OnWoxViewEvent = async (ctx: unknown, ev: Any) => {
+          await deps.runHook(ctx, inv2.source, inv2.label, inv2.command, "on_preview_event", [{
+            handler: ev?.Handler ?? ev?.handler ?? "",
+            key: ev?.Key ?? ev?.key ?? "",
+            args: ev?.Args ?? ev?.args ?? null,
+            type: ev?.Type ?? ev?.type ?? "",
+            result_id: "",
+            document_id: p.WoxViewID ?? "",
+          }]);
+        };
+      }
+      result.Preview = p;
+    }
+  }
+  if (inv.scriptId) {
+    result.Restore = {
+      Data: {
+        ...resultData,
+        script_id: inv.scriptId,
+        command: inv.command,
+        identity: identityKey,
+        q: JSON.stringify(inv.queryJson),
+      },
+      Dynamic: jbool(spec, "dynamic"),
+      ExcludeFromHomepage: jbool(spec, "exclude_from_homepage"),
+    };
+  }
+  return result;
+}
+
+function refinementsFromSpec(v: unknown): Any[] {
+  if (!Array.isArray(v)) return [];
+  const out: Any[] = [];
+  for (const r of v as Record<string, unknown>[]) {
+    const id = jstr(r, "id");
+    if (!id) continue;
+    const title = jstr(r, "title") || jstr(r, "label");
+    const options = Array.isArray(r.options)
+      ? (r.options as Record<string, unknown>[]).map((o) => {
+          const opt: Any = {
+            Value: jstr(o, "value"),
+            Title: jstr(o, "title") || jstr(o, "label"),
+          };
+          const icon = o.icon !== undefined ? imageFromSpec(o.icon) : undefined;
+          if (icon) opt.Icon = icon;
+          if (Array.isArray(o.keywords)) opt.Keywords = (o.keywords as unknown[]).filter((x) => typeof x === "string");
+          if (typeof o.count === "number") opt.Count = o.count;
+          return opt;
+        })
+      : [];
+    const type = jstr(r, "type");
+    out.push({
+      Id: id,
+      Title: title,
+      Type: type === "multiSelect" || type === "toggle" || type === "sort" ? type : "singleSelect",
+      Options: options,
+      DefaultValue: Array.isArray(r.default_value)
+        ? (r.default_value as unknown[]).filter((x) => typeof x === "string")
+        : undefined,
+      Hotkey: joptStr(r, "hotkey") ?? "",
+      Persist: jbool(r, "persist"),
+    });
+  }
+  return out;
+}
+
+function layoutFromSpec(v: unknown): Any | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const o = v as Record<string, unknown>;
+  const layout: Any = {};
+  if (o.grid && typeof o.grid === "object") {
+    const g = o.grid as Record<string, unknown>;
+    layout.GridLayout = {
+      Columns: typeof g.columns === "number" ? g.columns : 4,
+      AspectRatio: typeof g.aspect_ratio === "number" ? g.aspect_ratio : 1,
+      ShowTitle: jbool(g, "show_title", true),
+      ItemPadding: typeof g.item_padding === "number" ? g.item_padding : 6,
+      ItemMargin: typeof g.item_margin === "number" ? g.item_margin : 6,
+    };
+  }
+  const ratio = typeof o.preview_width_ratio === "number" ? o.preview_width_ratio
+    : typeof o.result_preview_width_ratio === "number" ? o.result_preview_width_ratio : undefined;
+  if (ratio !== undefined) layout.ResultPreviewWidthRatio = ratio;
+  const icon = o.icon !== undefined ? imageFromSpec(o.icon) : undefined;
+  if (icon) layout.Icon = icon;
+  return layout;
+}
+
+export function buildResponse(
+  deps: ResultDeps,
+  inv: Invocation,
+  output: unknown,
+): Any {
+  let resultsSpec: unknown = [];
+  let refinementsSpec: unknown = null;
+  let layoutSpec: unknown = null;
+  let previewSpec: unknown = null;
+  if (Array.isArray(output)) {
+    resultsSpec = output;
+  } else if (output && typeof output === "object") {
+    const o = output as Record<string, unknown>;
+    if ("results" in o) {
+      resultsSpec = o.results ?? [];
+      refinementsSpec = o.refinements ?? null;
+      layoutSpec = o.layout ?? null;
+      previewSpec = o.plugin_preview ?? null;
+    } else if ("title" in o || "text" in o) {
+      resultsSpec = [o];
+    }
+  } else if (typeof output === "string") {
+    resultsSpec = [{ title: output }];
+  }
+
+  const results: Any[] = [];
+  if (Array.isArray(resultsSpec)) {
+    (resultsSpec as unknown[]).forEach((item, idx) => {
+      if (item && typeof item === "object") {
+        const r = resultFromSpec(deps, inv, item as Record<string, unknown>, idx);
+        if (r) {
+          if (inv.boostScore > 0 && (r.Score ?? 0) < inv.boostScore) r.Score = inv.boostScore;
+          results.push(r);
+        }
+      }
+    });
+  }
+  const response: Any = { Results: results };
+  const refinements = refinementsFromSpec(refinementsSpec);
+  if (refinements.length) response.Refinements = refinements;
+  const layout = layoutFromSpec(layoutSpec);
+  if (layout) response.Layout = layout;
+  if (previewSpec && typeof previewSpec === "object") {
+    const p = previewFromSpec(previewSpec);
+    if (p) {
+      if (p.PreviewType === "woxview") {
+        const inv2 = inv;
+        p.OnWoxViewEvent = async (ctx: unknown, ev: Any) => {
+          await deps.runHook(ctx, inv2.source, inv2.label, inv2.command, "on_preview_event", [{
+            handler: ev?.Handler ?? ev?.handler ?? "",
+            key: ev?.Key ?? ev?.key ?? "",
+            args: ev?.Args ?? ev?.args ?? null,
+            type: ev?.Type ?? ev?.type ?? "",
+          }]);
+        };
+      }
+      response.PluginPreview = p;
+    }
+  }
+  return response;
+}
+
+export function errorResult(title: string, err: string, api: Any, ctx: unknown): Any {
+  return {
+    Title: title,
+    SubTitle: truncate(err, 160),
+    Icon: { ImageType: "emoji", ImageData: "⚠" },
+    Preview: { PreviewType: "text", PreviewData: err },
+    Actions: [
+      {
+        Id: "copy_error",
+        Type: "execute",
+        Name: "Copy Error",
+        IsDefault: true,
+        Action: async (c: unknown) => {
+          await api.Copy(c, { type: "text", text: err });
+        },
+      },
+    ],
+  };
+}
+
+export function emptyResult(title: string, subtitle: string, icon: string): Any {
+  return {
+    Title: title,
+    SubTitle: subtitle,
+    Icon: { ImageType: "emoji", ImageData: icon },
+  };
+}
+
+// --- built-in views -----------------------------------------------------------
+
+export const SCRIPT_TEMPLATE = `-- Describe your command; it appears under \`lua <name>\`.
+return {
+  name = "mycommand",
+  description = "What it does",
+  global = false, -- true: also callable without the \`lua\` prefix
+
+  on_query = function(q)
+    -- q.args: word array, q:rest(): args joined, q.search: args string
+    return {
+      {
+        title = "Hello from Lua",
+        subtitle = q:rest(),
+        copy = "hello", -- Enter copies this (implicit action)
+      },
+    }
+  end,
+}
+`;
+
+export function sanitizeScriptName(raw: string): string {
+  const trimmed = raw.trim().replace(/\.lua$/i, "");
+  const out = trimmed.replace(/[^A-Za-z0-9_-]/g, "-").replace(/^-+|-+$/g, "");
+  return [...out].slice(0, 64).join("");
+}
+
+export interface BuiltinDeps extends ResultDeps {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  api: any;
+  dataDir: string;
+  pluginDir: string;
+  onSaved: () => Promise<void>;
+}
+
+export function commandListing(
+  deps: BuiltinDeps,
+  cfg: PluginSettings,
+  registry: Registry,
+  words: string[],
+): Any[] {
+  const needles = words.map((w) => w.toLowerCase());
+  const items: Any[] = [];
+  for (const meta of registry.commands) {
+    if (meta.hidden) continue;
+    if (!visibleInListing(meta, needles)) continue;
+    const script = registry.scripts.find((s) => s.id === meta.scriptId);
+    if (!script) continue;
+    items.push(commandResult(deps, cfg, meta, script));
+    if (items.length >= cfg.maxResults) break;
+  }
+  if (items.length === 0) {
+    if (registry.scripts.length === 0 && registry.errors.length === 0) {
+      return setupResults(deps, cfg);
+    }
+    items.push(
+      emptyResult("No Lua commands found", "Try `lua list`, or create a script with `lua new`", "🌙"),
+      newScriptResult(deps, "mycommand"),
+    );
+  }
+  return items;
+}
+
+function commandResult(
+  deps: BuiltinDeps,
+  cfg: PluginSettings,
+  meta: CommandMeta,
+  script: DiscoveredScript,
+): Any {
+  const actions: Any[] = [
+    {
+      Id: "run_command",
+      Type: "execute",
+      Name: "Run command",
+      IsDefault: true,
+      PreventHideAfterAction: true,
+      Action: async (ctx: unknown) => {
+        await deps.api.ChangeQuery(ctx, { QueryType: "input", QueryText: `lua ${meta.name} ` });
+      },
+    },
+    {
+      Id: "copy_name",
+      Type: "execute",
+      Name: "Copy command name",
+      Action: async (ctx: unknown) => {
+        await deps.api.Copy(ctx, { type: "text", text: `lua ${meta.name}` });
+      },
+    },
+  ];
+  if (script.id.startsWith("data:")) {
+    actions.push(editScriptAction(deps, script));
+  } else if (cfg.scriptsDir) {
+    const dir = cfg.scriptsDir;
+    actions.push({
+      Id: "open_folder",
+      Type: "execute",
+      Name: "Open scripts folder",
+      Action: async () => {
+        openFolderNative(dir);
+      },
+    });
+  }
+  const subtitleParts: string[] = [];
+  if (meta.description) subtitleParts.push(meta.description);
+  if (meta.global) subtitleParts.push(`global: \`${meta.name} …\``);
+  subtitleParts.push(`${script.stem} (${script.origin})`);
+  return {
+    Id: `lua-cmd-${meta.name}`,
+    Title: meta.aliases.length ? `${meta.name} (${meta.aliases.join(", ")})` : meta.name,
+    SubTitle: subtitleParts.join(" · "),
+    Icon: imageFromSpec(meta.icon) ?? { ImageType: "emoji", ImageData: "🌙" },
+    IdentityKey: `lua:cmd:${meta.name}`,
+    Group: `${script.stem}.lua`,
+    GroupScore: 0,
+    Actions: actions,
+    Preview: {
+      PreviewType: "markdown",
+      PreviewData: `# ${meta.name}\n\n${meta.description || "No description."}\n\n- Script: \`${script.stem}.lua\` (${script.origin})\n- Global: ${meta.global ? "yes" : "no"}\n- match_exact: ${meta.match_exact ? "yes" : "no"}`,
+    },
+  };
+}
+
+export function openFolderNative(dir: string) {
+  const platform = process.platform;
+  const cmd = platform === "win32" ? "explorer.exe" : platform === "darwin" ? "open" : "xdg-open";
+  const child = spawn(cmd, [dir], { detached: true, stdio: "ignore" });
+  child.unref();
+}
+
+export function editScriptAction(deps: BuiltinDeps, script: DiscoveredScript): Any {
+  const relPath = script.id.startsWith("data:") ? script.id.slice("data:".length) : "";
+  const isData = relPath.startsWith("scripts/");
+  return {
+    Id: "edit_script",
+    Type: "form",
+    Name: "Edit in Wox…",
+    PreventHideAfterAction: true,
+    Form: formFields([{ key: "code", label: "Lua code", default: script.source, max_lines: 40 }]),
+    OnSubmit: async (ctx: unknown, formCtx: Any) => {
+      void ctx;
+      if (!isData) {
+        await deps.api.ShowToastMsg(ctx, { Message: "Folder scripts are read-only here — edit the file in your editor" });
+        return;
+      }
+      const code = String(formCtx?.Values?.code ?? "");
+      try {
+        const full = path.join(deps.dataDir, relPath);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, code);
+        await deps.api.ShowToastMsg(ctx, { Message: `Saved ${script.stem}.lua` });
+        await deps.onSaved();
+      } catch (e) {
+        await deps.api.ShowToastMsg(ctx, { Message: `Could not save script: ${String(e)}` });
+      }
+    },
+  };
+}
+
+export function newScriptResult(deps: BuiltinDeps, initialName: string): Any {
+  return {
+    Title: "New Lua script",
+    SubTitle: "Write a command in Lua — saved to this plugin's data folder",
+    Icon: { ImageType: "emoji", ImageData: "🌙" },
+    Preview: {
+      PreviewType: "markdown",
+      PreviewData: "# New Lua script\n\nScripts return a spec table with an `on_query(q)` function that returns result tables. See `lua help` for the full API cheat sheet.",
+    },
+    Actions: [
+      {
+        Id: "create_script",
+        Type: "form",
+        Name: "Create script",
+        IsDefault: true,
+        PreventHideAfterAction: true,
+        Form: formFields([
+          { key: "name", label: "Command name", default: initialName, max_lines: 1 },
+          { key: "code", label: "Lua code", default: SCRIPT_TEMPLATE, max_lines: 24 },
+        ]),
+        OnSubmit: async (ctx: unknown, formCtx: Any) => {
+          const stem = sanitizeScriptName(String(formCtx?.Values?.name ?? ""));
+          const code = String(formCtx?.Values?.code ?? "");
+          if (!stem || !code.trim()) {
+            await deps.api.ShowToastMsg(ctx, { Message: "LuaScripts: name and code are required" });
+            return;
+          }
+          try {
+            const dir = path.join(deps.dataDir, "scripts");
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(path.join(dir, `${stem}.lua`), code);
+            await deps.api.ShowToastMsg(ctx, { Message: `Created lua ${stem}` });
+            await deps.onSaved();
+          } catch (e) {
+            await deps.api.ShowToastMsg(ctx, { Message: `Could not create script: ${String(e)}` });
+          }
+        },
+      },
+    ],
+  };
+}
+
+export function setupResults(deps: BuiltinDeps, cfg: PluginSettings): Any[] {
+  const items: Any[] = [
+    {
+      Title: "No Lua scripts yet",
+      SubTitle: "Create a custom command in Lua — it takes a minute",
+      Icon: { ImageType: "emoji", ImageData: "🌙" },
+      Preview: {
+        PreviewType: "markdown",
+        PreviewData: "# LuaScripts\n\nCustom Wox commands written in Lua. Create commands with actions, previews, forms, HTTP, clipboard, files, alarms, downloads — the whole Wox API is available as `wox.*` in Lua.\n\n- `lua new` — create a script in Wox\n- `lua help` — cheat sheet\n- Settings → *Scripts folder* — also load `.lua` files from your own folder",
+      },
+      Actions: [
+        {
+          Id: "restore_examples",
+          Type: "execute",
+          Name: "Restore example scripts",
+          IsDefault: true,
+          PreventHideAfterAction: true,
+          Action: async (ctx: unknown) => {
+            let wrote = 0;
+            for (const stem of ["hello", "github", "calc"]) {
+              try {
+                const src = fs.readFileSync(path.join(deps.pluginDir, "examples", `${stem}.lua`), "utf-8");
+                const dir = path.join(deps.dataDir, "scripts");
+                fs.mkdirSync(dir, { recursive: true });
+                fs.writeFileSync(path.join(dir, `${stem}.lua`), src);
+                wrote++;
+              } catch { /* missing example */ }
+            }
+            await deps.api.ShowToastMsg(ctx, { Message: `Restored ${wrote} example script(s)` });
+            await deps.onSaved();
+          },
+        },
+      ],
+    },
+    newScriptResult(deps, "mycommand"),
+  ];
+  if (!cfg.scriptsDir) {
+    items.push(emptyResult(
+      "Tip: load scripts from a folder",
+      "Set *Scripts folder* in the plugin settings to load .lua files from your own directory",
+      "📁",
+    ));
+  }
+  return items;
+}
+
+export const CHEAT_SHEET = `# LuaScripts cheat sheet
+
+A **script** is a \`.lua\` file. It returns a command spec (or calls
+\`wox.command{...}\` once per command):
+
+\`\`\`lua
+return {
+  name = "gh",                 -- first word after \`lua\` (unique)
+  aliases = { "github" },      -- optional extra words
+  description = "Search GitHub",
+  icon = "🐙",                 -- emoji, or { type = "url", data = "…" }
+  global = true,               -- also callable without the \`lua\` prefix
+  match_exact = true,          -- only surface when the full name is typed
+
+  on_query = function(q)
+    -- q.args (array), q:rest() (joined), q.search, q.raw_query,
+    -- q.refinements, q.selection, q.env (window title/pid/browser)
+    return {
+      {
+        title = "GitHub: " .. q:rest(),
+        subtitle = "…",
+        url = "https://…",             -- implicit Open action
+        actions = {
+          { name = "Open", url = "…", default = true },
+          { name = "Copy", copy = "…", hotkey = "ctrl+shift+c" },
+          { name = "Save…", action = "save", form = {
+              { key = "text", label = "Text", max_lines = 3 } } },
+        },
+        preview = { type = "markdown", data = "# hi" },
+        data = { id = "42" },          -- passed to actions as ctx.data
+      },
+    }
+  end,
+
+  actions = {
+    save = function(ctx)               -- ctx.data, ctx.form, ctx.query…
+      wox.toast("saved")
+      return { refresh = true }        -- effects: toast/copy/open_url/…
+    end,
+  },
+
+  on_tool = function(input) return { ok = true } end,  -- PluginTools
+  on_alarm = function(a) end,
+  on_tick = function() end,             -- every 60s when scheduled ticks are enabled
+  on_restore = function(req) return { title = req.title } end,
+}
+\`\`\`
+
+Result fields: \`title\` (required), \`subtitle\`, \`icon\`, \`id\`, \`score\`,
+\`group\`, \`tails = { "text", { image = …, tooltip = … } }\`,
+\`preview = { type = "text|markdown|image|url|file|woxview", data = … }\`,
+\`identity_key\`, \`dynamic\`, \`exclude_from_homepage\`.
+\`on_query\` may also return
+\`{ results = {…}, refinements = {…}, layout = {…}, plugin_preview = {…} }\`.
+
+Icons: \`{ type = "fileicon", data = "<path to exe/file>" }\` makes Wox
+extract the file's own OS icon — no image files needed.
+
+## The \`wox.*\` API (all of Wox, from Lua)
+
+- UI: \`wox.toast\`, \`wox.toolbar_show/clear\`, \`wox.attention_push\`,
+  \`wox.refresh_query\`, \`wox.change_query\`, \`wox.hide_app/show_app/is_visible\`,
+  \`wox.theme_colors\`, \`wox.update_result\`, \`wox.update_preview(_data)\`,
+  \`wox.window.create/show/hide/close/set_options/content_*/get_bounds/save_file\`
+- Clipboard/launch: \`wox.copy\`, \`wox.open_url\`, \`wox.exec(cmd)\`, \`wox.spawn(exe, args)\`
+- Network: \`wox.http.fetch{…}\`, \`wox.http.fetch_batch{…}\`,
+  \`wox.download.start{…}\` (with \`on_progress\` hook), \`wox.archive.open/read_next/close\`
+- Files: \`wox.fs.list_dir/stat/read_file/open_folder/…\`,
+  \`wox.data.read/write/delete/list/copy_to\` (private durable storage),
+  \`wox.cache.read/write/delete\`
+- State: \`wox.setting.get/set/list/set_many\`, \`wox.db.exec/query/delete/rename\`
+  (private SQLite), \`wox.match(query, candidates)\`, \`wox.json.encode/decode\`
+- Time/misc: \`wox.alarm.create/clear/get/list/clear_all\`,
+  \`wox.audio.play/effect/control/state\`, \`wox.keep_alive_acquire/release\`,
+  \`wox.now()\`, \`wox.env()\`, \`wox.log(level, msg)\`
+- Lua stdlib: full 5.4 (string patterns, table, math, utf8, coroutine,
+  os.time/date). \`os.execute\` routes through \`wox.exec\`; \`io\`/\`debug\` are
+  removed — use \`wox.fs\` instead.
+
+Scripts are reloaded automatically when files change (and with \`lua reload\`).
+Mutating \`wox.*\` calls are disabled while a script loads, so top-level code
+should only register commands.
+`;
+
+export function helpResults(deps: BuiltinDeps): Any[] {
+  return [
+    {
+      Title: "How to write a Lua script",
+      SubTitle: "Command spec, result fields, hooks, and the full wox.* API",
+      Icon: { ImageType: "emoji", ImageData: "📖" },
+      Preview: { PreviewType: "markdown", PreviewData: CHEAT_SHEET },
+      Actions: [
+        {
+          Id: "copy_cheatsheet",
+          Type: "execute",
+          Name: "Copy cheat sheet",
+          IsDefault: true,
+          Action: async (ctx: unknown) => {
+            await deps.api.Copy(ctx, { type: "text", text: CHEAT_SHEET });
+          },
+        },
+        {
+          Id: "new",
+          Type: "execute",
+          Name: "New script…",
+          PreventHideAfterAction: true,
+          Action: async (ctx: unknown) => {
+            await deps.api.ChangeQuery(ctx, { QueryType: "input", QueryText: "lua new" });
+          },
+        },
+      ],
+    },
+    {
+      Title: "Built-in commands",
+      SubTitle: "list · help · new · edit · run · reload · doctor · open",
+      Icon: { ImageType: "emoji", ImageData: "🧰" },
+      Preview: {
+        PreviewType: "markdown",
+        PreviewData: "- `lua` / `lua list` — browse all commands\n- `lua new [name]` — create a script in Wox\n- `lua edit <name>` — edit a data-folder script\n- `lua run <code>` — evaluate a Lua snippet as a command\n- `lua reload` — rescan script files now\n- `lua doctor` — diagnostics\n- `lua open` — open the scripts folder",
+      },
+      Actions: [
+        {
+          Id: "list",
+          Type: "execute",
+          Name: "List commands",
+          IsDefault: true,
+          PreventHideAfterAction: true,
+          Action: async (ctx: unknown) => {
+            await deps.api.ChangeQuery(ctx, { QueryType: "input", QueryText: "lua list" });
+          },
+        },
+      ],
+    },
+  ];
+}
+
+export function doctorResults(
+  deps: BuiltinDeps,
+  cfg: PluginSettings,
+  registry: Registry,
+  platform: string,
+  pluginDir: string,
+): Any[] {
+  const details = [
+    "# LuaScripts doctor",
+    "",
+    `- Platform: \`${platform}\``,
+    `- Plugin directory: \`${pluginDir}\``,
+    `- Scripts folder setting: \`${cfg.scriptsDir || "(not set)"}\``,
+    `- Global commands enabled: ${cfg.enableGlobal}`,
+    `- Scripts loaded: ${registry.scripts.length} (${registry.commands.length} commands, ${registry.errors.length} errors)`,
+    "",
+    registry.errors.length
+      ? `## Script errors\n\n${registry.errors.map((e) => `- \`${e.stem}.lua\`: ${e.message}`).join("\n")}`
+      : "",
+  ].join("\n");
+  const items: Any[] = [
+    {
+      Title: "LuaScripts doctor",
+      SubTitle: `${registry.scripts.length} script(s) · ${registry.commands.length} command(s) · ${registry.errors.length} error(s)`,
+      Icon: { ImageType: "emoji", ImageData: "🩺" },
+      Preview: { PreviewType: "markdown", PreviewData: details },
+      Actions: [
+        {
+          Id: "copy_doctor",
+          Type: "execute",
+          Name: "Copy diagnostics",
+          IsDefault: true,
+          Action: async (ctx: unknown) => {
+            await deps.api.Copy(ctx, { type: "text", text: details });
+          },
+        },
+      ],
+    },
+  ];
+  for (const err of registry.errors) {
+    items.push(errorResult(`${err.stem}.lua failed to load`, err.message, deps.api, null));
+  }
+  for (const script of registry.scripts) {
+    const result: Any = {
+      Id: `doctor-${script.id}`,
+      Title: `${script.stem}.lua`,
+      SubTitle: `${script.origin} · ${script.path || script.id}`,
+      Icon: { ImageType: "emoji", ImageData: "🌙" },
+    };
+    if (script.id.startsWith("data:")) {
+      result.Actions = [editScriptAction(deps, script)];
+      result.Actions[0].IsDefault = true;
+    } else if (cfg.scriptsDir) {
+      const dir = cfg.scriptsDir;
+      result.Actions = [
+        {
+          Id: "open_folder",
+          Type: "execute",
+          Name: "Open scripts folder",
+          IsDefault: true,
+          Action: async () => { openFolderNative(dir); },
+        },
+      ];
+    }
+    items.push(result);
+  }
+  return items;
+}

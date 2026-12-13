@@ -1,0 +1,154 @@
+# Wox Plugin LuaScripts
+
+Custom commands for [Wox](https://github.com/Wox-launcher/Wox) written in **Lua**, with the full Wox plugin API available to scripts as `wox.*` — plus direct process execution (`wox.exec`/`wox.spawn`). Node.js plugin (`@wox-launcher/wox-plugin` SDK) embedding [wasmoon](https://github.com/kyren/wasmoon) (Lua 5.4 compiled to WASM).
+
+Inspired by [Wox.Custom.Commands.Plugin](https://github.com/sachadvr/Wox.Custom.Commands.Plugin): where that runs shell strings, LuaScripts runs real Lua scripts that return rich results (previews, actions, forms, refinements) and can use HTTP, clipboard, files, SQLite, alarms, downloads, windows, process execution, and more.
+
+> **Trust model**: like sachadvr's plugin, this is an *unsandboxed* Node.js plugin — scripts run with your full user privileges (including `wox.exec`). Only install scripts you wrote or trust, exactly as you would a shell command.
+
+## Usage
+
+Triggers: `lua` and `*` (global, for scripts marked `global = true`).
+
+| Query | Action |
+| --- | --- |
+| `lua` | Browse all commands (fuzzy-filter by typing more words) |
+| `lua <command> <args>` | Run a Lua command |
+| `<command> <args>` | Same, for global commands only (e.g. `gh rust`), anywhere in Wox |
+| `lua list` / `lua help` | List commands / scripting cheat sheet |
+| `lua new [name]` | Create a script in Wox (editor form) |
+| `lua edit <name>` | Edit a Wox-managed script in Wox |
+| `lua run <code>` | Evaluate a Lua snippet as an ephemeral command |
+| `lua reload` | Rescan script files now (also automatic) |
+| `lua doctor` | Diagnostics: scripts, permissions, load errors |
+| `lua open` | Open the configured scripts folder |
+
+Built-in names (`list help new edit run reload doctor open`) are reserved and shadow same-named scripts when typed as the first word after `lua`.
+
+On any listed command, the action panel (Enter menu) offers **Run command** (changes the query to `lua <name> `), **Copy command name**, **Edit in Wox…** (Wox-managed scripts), or **Open scripts folder** (folder scripts).
+
+Three example scripts (`hi`, `gh`, `calc`) are seeded into the plugin's data folder on first run.
+
+## Where scripts live
+
+1. **Wox data folder** (`scripts/*.lua`, plugin-private, durable) — managed from Wox with `lua new`/`lua edit`. Best for getting started.
+2. **Scripts folder** (Settings → *Scripts folder*, a `dirPath` setting) — pick any folder; every `*.lua` file in it becomes a command. Read-only from Wox (edit in your editor/repo). A folder script with the same file stem as a data script **wins**.
+
+Scripts are discovered on init and rescanned automatically when files change (2 s throttle; `lua reload` forces it). Sibling scripts can `require` each other by file stem (`require("lib")` loads `lib.lua` in the same VM).
+
+During load, a script's top level runs in *registration mode*: `wox.command{...}`/return-value specs are collected, and mutating `wox.*` calls (HTTP, clipboard, writes…) are inert. Top-level code should only register commands.
+
+## Writing a script
+
+A script returns a command spec (or calls `wox.command(spec)` once per command):
+
+```lua
+return {
+  name = "gh",                  -- first word after `lua` (single token)
+  aliases = { "github" },       -- optional
+  description = "Search GitHub",
+  icon = "🐙",                  -- emoji string, "url:…"/"svg:…" prefixed,
+                                -- or { type = "url", data = "…" }
+  global = true,                -- also trigger without the `lua` prefix
+  match_exact = true,           -- only surface when the full name is typed (no fuzzy listing)
+
+  on_query = function(q)
+    -- q.args: word array · q:rest(): args joined by space
+    -- q.search: args string · q.input: everything after the trigger
+    -- q.raw_query, q.command, q.trigger_keyword, q.refinements,
+    -- q.context_data, q.selection {type,text,file_paths},
+    -- q.env {active_window_title, active_window_pid, active_browser_url, …}
+    local query = q:rest()
+    return {
+      {
+        title = "GitHub: " .. query,
+        subtitle = "https://github.com/search?q=" .. query,
+        url = "https://github.com/search?q=" .. query,  -- implicit Open action
+        actions = {
+          { name = "Open", url = "…", default = true },
+          { name = "Copy query", copy = query },
+          { name = "Save…", action = "save", form = {
+              { key = "text", label = "Text", max_lines = 3 } } },
+        },
+        preview = { type = "markdown", data = "# " .. query }, -- or text/image/…
+        data = { id = "42" },        -- reached by actions as ctx.data
+        identity_key = "gh:" .. query, -- MRU identity (with restore data)
+      },
+    }
+  end,
+
+  actions = {
+    save = function(ctx)  -- ctx.data, ctx.form, ctx.query, ctx.result, ctx.env
+      wox.toast("saved: " .. ctx.form.text)
+      return { refresh = true }   -- effects: toast/copy/open_url/refresh/change_query
+    end,
+  },
+
+  on_tool = function(input) return { ok = true } end,   -- PluginTools
+  on_alarm = function(a) end,                            -- wox.alarm.create
+  on_tick = function() end,                              -- every 60 s (scheduled)
+  on_restore = function(req) return { title = req.title } end,
+  on_result_action = function(payload, form) end,        -- cross-plugin action
+}
+```
+
+`on_query` may return an array of result tables, a single result table, a string, or `{ results = {…}, refinements = {…}, layout = {…}, plugin_preview = {…} }`.
+
+Result fields: `title` (required), `subtitle`, `icon`, `id`, `score`, `group` (string or `{name, score}`), `tails` (strings or `{text=…}`/`{image=…, tooltip=…, width=…, height=…}`), `preview`, `identity_key`, `dynamic`/`exclude_from_homepage` (MRU restore), `data`/`context_data`, `actions`, plus shorthands `url` (implicit Open) and `copy` (implicit Copy; added automatically when a result has no actions). For icons, `{ type = "fileicon", data = "<path to exe/file>" }` (or the string `"fileicon:<path>"`) makes Wox extract the file's own OS icon — no image files needed.
+
+Action fields: `name` (required), `action`/`run`/`fn` (named Lua function in the command's `actions` table, or a global), `copy`, `open_url`/`url`, `change_query` (+ `refinements`), `refresh`, `toast`, `form`/`fields` (textbox/select/checkbox/password field specs), `default`, `prevent_hide`, `hotkey`, `icon`, `id`, `search_aliases`. Forms submit their values as `ctx.form`.
+
+Every invocation runs in a **fresh VM** (reloading the script source): actions are addressed by function name, and scripts should not rely on module-level mutable state surviving between keystrokes. Use `wox.data`, `wox.cache`, `wox.db`, or `wox.setting` for durable state.
+
+### The `wox.*` API
+
+| Area | Functions |
+| --- | --- |
+| Log/i18n | `wox.log(level,msg)`, `wox.log_info/debug/warn/error`, `wox.translate(key)` |
+| UI | `wox.toast(msg,{title,action})`, `wox.toolbar_show/clear`, `wox.attention_push`, `wox.refresh_query`, `wox.change_query`, `wox.hide_app/show_app/is_visible`, `wox.theme_colors`, `wox.update_result`, `wox.update_preview(_data)`, `wox.window.create/show/hide/close/set_options/content_set/content_update/content_command/get_bounds/save_file` (WoxView windows; events go to `on_window_event`) |
+| Clipboard/launch | `wox.copy(text)` / `wox.copy{image=…}`, `wox.open_url(url)` |
+| Network | `wox.http.fetch({url,method,headers,body,timeout_ms,…})`, `wox.http.fetch_batch`, `wox.net.request_permission/list_permissions/revoke_permission` (runtime host grants), `wox.download.start{…,on_progress="hook"}/status/cancel/delete_cache`, `wox.archive.open/read_next/close` |
+| Files | `wox.fs.list_dir/stat/read_file/open_folder/request_permission/list_permissions/revoke_permission` (only inside the configured scripts folder or runtime-granted dirs); `wox.data.read/write/delete/list/copy_to` (private durable storage); `wox.cache.read/write/delete` |
+| State | `wox.setting.get/set/list/set_many`, `wox.db.exec/query/delete/rename` (private SQLite, `scope="data"` for durable), `wox.match(query,candidates)`, `wox.json.encode/decode` |
+| Time/misc | `wox.alarm.create/clear/get/list/clear_all` (fires `on_alarm`), `wox.audio.play/effect/control/state`, `wox.keep_alive_acquire/release`, `wox.now()`, `wox.is_canceled()`, `wox.env()`, `wox.command(spec)`, `wox.plugin_dir()`, `wox.platform()` |
+
+Option-table APIs return a result table (`{success=…, err_msg=…, …}`) instead of raising, so scripts can pattern-match failures. `wox.json.decode` and malformed patterns raise Lua errors.
+
+### Lua environment
+
+Full Lua 5.4 (wasmoon): the complete standard library including `string` patterns, `table.sort`, `math`, `utf8`, `coroutine`, `os.time/os.date`, `require` (sibling scripts by stem), `load`, and `print` (routed to the Wox log). Colon syntax works everywhere (`s:upper()`, `q:rest()`).
+
+Deliberately removed: `io`, `debug`, `dofile`/`loadfile`, `package.loadlib`, `os.getenv`, `os.exit`. File access goes through `wox.fs`/`wox.data`; process execution through `wox.exec`/`wox.spawn` (`os.execute` forwards to `wox.exec`).
+
+Host calls from Lua look synchronous: the prelude awaits the underlying async host functions transparently (wasmoon coroutine wrapper), so scripts never deal with promises. Each invocation gets a fresh VM (~1 ms to create) and is bounded by a wall-clock budget (`maxExecMs` setting, default 2 s) enforced by killing the engine on timeout.
+
+## PluginTools and cross-plugin actions
+
+- `list_lua_commands` — list registered commands.
+- `run_lua_command({command, input})` — call a command's `on_tool(input)`.
+- `run_lua_snippet({code, input})` — run a Lua chunk as a tool (disable in settings if unwanted).
+- **Run Lua script…** appears in the action panel of text/URL/file results from other plugins. Pick a command and it receives `on_result_action(payload, form)` with the typed payload (text/url/path/paths/source).
+
+## Permissions
+
+This is an **unsandboxed Node.js plugin**: it runs with your user privileges, like sachadvr's Custom Commands. `wox.fs`, `wox.http`, and `wox.exec` are unrestricted — treat every script as shell code you personally vouch for. (The `wox.net.*`/`wox.fs.request_permission` calls still exist for API compatibility and simply report success.)
+
+- **Global commands need Wox's background-running approval.** Wox strips the `*` trigger for plugins without it, so `global = true` scripts silently never trigger until you approve the plugin in Wox's process/plugin permissions review (the `lua`-prefixed path keeps working either way). Related host gotchas found while testing: `TriggerDebounceMs` must not contain a `"*"` key (the host rejects the whole manifest), and a `scheduled` lifecycle needs a `Reason` field plus its own approval — the shipped manifest therefore stays `on_demand` and ticks are driven by an internal 60 s timer instead, so `on_tick` hooks fire whenever the plugin process is alive.
+
+## Build
+
+Requires Node.js 20+ (the Wox Node.js runtime), pnpm, and Wox 2.5.2+.
+
+```
+make test      # build + harness test (query/action/global/exec round-trips)
+make package   # produces wox.plugin.luascripts.wox — sideload it in Wox
+```
+
+The bundle is a single `index.js` (ncc) plus wasmoon's `glue.wasm` and `prelude.lua` beside it.
+
+## Differences from Wox.Custom.Commands.Plugin
+
+- Lua scripts instead of shell strings; results can carry previews, multiple actions, forms, refinements, MRU restore, groups, tails, and scores.
+- Commands are subcommands of `lua` by default; `global = true` scripts also trigger bare (like the reference plugin's `*`), individually opt-in per script rather than all-or-nothing.
+- Direct execution when you want it: `wox.exec`/`wox.spawn` (and `os.execute`) run real commands from Lua — same trust model as the reference plugin's shell snippets, but with Lua logic around them.
+- Scripts live as real `.lua` files (data folder or your own folder) with modules via `require`, hot-reload on change, and `$@`/`$1` substitution is replaced by `q.args`/`q:rest()`.

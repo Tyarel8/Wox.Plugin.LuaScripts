@@ -1,0 +1,5 @@
+packages:
+  - '.'
+# The Wox SDK publishes frequently (0.0.x); don't let pnpm's default
+# minimum-release-age policy block installs of same-day releases.
+minimumReleaseAge: 0
