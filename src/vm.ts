@@ -327,7 +327,10 @@ export async function registerScript(
           const plain = toPlain(v) as Record<string, unknown> | unknown[];
           if (Array.isArray(plain)) {
             for (const e of plain) if (e && typeof e === "object") specs.push(e);
-          } else if (typeof (plain as Record<string, unknown>).name === "string") {
+          } else if (
+            typeof (plain as Record<string, unknown>).name === "string" ||
+            (plain as Record<string, unknown>).library === true
+          ) {
             specs.push(plain);
           }
         }

@@ -34,7 +34,7 @@ Three example scripts (`hi`, `gh`, `calc`) are seeded into the plugin's data fol
 1. **Wox data folder** (`scripts/*.lua`, plugin-private, durable) — managed from Wox with `lua new`/`lua edit`. Best for getting started.
 2. **Scripts folder** (Settings → *Scripts folder*, a `dirPath` setting) — pick any folder; every `*.lua` file in it becomes a command. Read-only from Wox (edit in your editor/repo). A folder script with the same file stem as a data script **wins**.
 
-Scripts are discovered on init and rescanned automatically when files change (2 s throttle; `lua reload` forces it). Sibling scripts can `require` each other by file stem (`require("lib")` loads `lib.lua` in the same VM).
+Scripts are discovered on init and rescanned automatically when files change (2 s throttle; `lua reload` forces it). Sibling scripts can `require` each other by file stem (`require("lib")` loads `lib.lua` in the same VM). A file that only holds shared helpers should return a spec with `library = true` (plus the helper fields): library scripts load through `require` but are not commands — they don't appear in `lua list` or PluginTools, can't be dispatched, and don't count as load errors in `lua doctor`. Keep library top levels pure (function definitions and constants), as with registration mode.
 
 During load, a script's top level runs in *registration mode*: `wox.command{...}`/return-value specs are collected, and mutating `wox.*` calls (HTTP, clipboard, writes…) are inert. Top-level code should only register commands.
 

@@ -990,6 +990,7 @@ export function doctorResults(
   platform: string,
   pluginDir: string,
 ): Any[] {
+  const libraryCount = registry.scripts.filter((s) => s.library).length;
   const details = [
     "# LuaScripts doctor",
     "",
@@ -997,7 +998,7 @@ export function doctorResults(
     `- Plugin directory: \`${pluginDir}\``,
     `- Scripts folder setting: \`${cfg.scriptsDir || "(not set)"}\``,
     `- Global commands enabled: ${cfg.enableGlobal}`,
-    `- Scripts loaded: ${registry.scripts.length} (${registry.commands.length} commands, ${registry.errors.length} errors)`,
+    `- Scripts loaded: ${registry.scripts.length} (${registry.commands.length} commands, ${libraryCount} libraries, ${registry.errors.length} errors)`,
     "",
     registry.errors.length
       ? `## Script errors\n\n${registry.errors.map((e) => `- \`${e.stem}.lua\`: ${e.message}`).join("\n")}`
@@ -1029,7 +1030,7 @@ export function doctorResults(
     const result: Any = {
       Id: `doctor-${script.id}`,
       Title: `${script.stem}.lua`,
-      SubTitle: `${script.origin} · ${script.path || script.id}`,
+      SubTitle: `${script.origin}${script.library ? " · library" : ""} · ${script.path || script.id}`,
       Icon: { ImageType: "emoji", ImageData: "🌙" },
     };
     if (script.id.startsWith("data:")) {

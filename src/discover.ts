@@ -12,6 +12,8 @@ export interface DiscoveredScript {
   origin: string;
   path: string;
   fingerprint: string;
+  /** True when the script only registered library specs (require-only). */
+  library?: boolean;
 }
 
 export interface CommandMeta {
@@ -155,6 +157,7 @@ interface CacheEntry {
   commands: CommandMeta[];
   hooks: string[];
   error?: string;
+  library?: boolean;
 }
 
 export interface DiscoverDeps {
@@ -240,6 +243,7 @@ export async function discover(deps: DiscoverDeps): Promise<Registry> {
         commands: deps.prev.commands.filter((c) => c.scriptId === script.id),
         hooks: deps.prev.globalHooks.get(script.stem) ?? [],
         error: deps.prev.errors.find((e) => e.stem === script.stem)?.message,
+        library: script.library,
       });
     }
   }
@@ -253,6 +257,7 @@ export async function discover(deps: DiscoverDeps): Promise<Registry> {
       commands.push(...cached.commands);
       if (cached.hooks.length) globalHooks.set(script.stem, cached.hooks);
       if (cached.error) errors.push({ stem: script.stem, message: cached.error });
+      if (cached.library) script.library = true;
       continue;
     }
     const host: HostContext = {
@@ -287,8 +292,15 @@ export async function discover(deps: DiscoverDeps): Promise<Registry> {
       );
       if (hooks.length) globalHooks.set(script.stem, hooks);
       let any = false;
+      let anyLibrary = false;
       for (const spec of specs) {
         if (spec && typeof spec === "object" && !Array.isArray(spec)) {
+          // Library specs are require-only modules, not commands: they stay
+          // in requireSources (built from every script) but get no meta.
+          if ((spec as Record<string, unknown>).library === true) {
+            anyLibrary = true;
+            continue;
+          }
           const meta = parseMeta(spec as Record<string, unknown>, script);
           if (meta) {
             commands.push(meta);
@@ -296,7 +308,8 @@ export async function discover(deps: DiscoverDeps): Promise<Registry> {
           }
         }
       }
-      if (!any && specs.length === 0) {
+      if (anyLibrary && !any) script.library = true;
+      if (!any && !anyLibrary && specs.length === 0) {
         errors.push({
           stem: script.stem,
           message: "script registered no commands (call wox.command{...} or return a spec table)",

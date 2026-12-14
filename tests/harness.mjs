@@ -104,6 +104,25 @@ fs.writeFileSync(
 }`,
 );
 
+fs.writeFileSync(
+  path.join(scriptsDir, "testlib.lua"),
+  `return {
+  library = true,
+  greet = function(name) return "hello " .. name end,
+}`,
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "libtest.lua"),
+  `return {
+  name = "libtest",
+  description = "library require probe",
+  on_query = function(q)
+    local lib = require("testlib")
+    return { { title = lib.greet("wox"), copy = "x" } }
+  end,
+}`,
+);
+
 const calls = { toast: [], copy: [], log: [], changeQuery: [] };
 const fakeApi = {
   Log: async () => {},
@@ -265,5 +284,27 @@ res = await queryFn(ctx, {
 const listing = res.Results.find((r) => r.Title === "helpertest");
 assert.ok(listing, "listing shows helpertest");
 assert.equal(listing.Icon?.ImageType, "base64", "listing icon embedded from relative path");
+
+// library=true: require() loads the sibling module at query time, and the
+// library itself registers no command and no doctor error.
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "lua", Command: "", Search: "libtest", RawQuery: "lua libtest",
+});
+assert.equal(res.Results[0]?.Title, "hello wox", `library require probe, got ${res.Results[0]?.Title}`);
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "lua", Command: "", Search: "testlib", RawQuery: "lua testlib",
+});
+assert.ok(
+  !res.Results.some((r) => r.Title === "testlib" || r.Title === "hello wox"),
+  "library must not surface as a command",
+);
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "lua", Command: "", Search: "doctor", RawQuery: "lua doctor",
+});
+const doctorText = res.Results[0]?.Preview?.PreviewData ?? "";
+assert.ok(doctorText.includes("1 libraries"), `doctor counts the library, got: ${doctorText}`);
+assert.ok(!doctorText.includes("Script errors"), `doctor must not error on the library, got: ${doctorText}`);
+const libRow = res.Results.find((r) => r.Title === "testlib.lua");
+assert.ok(libRow?.SubTitle?.includes("library"), `doctor labels testlib.lua as library, got: ${libRow?.SubTitle}`);
 
 console.log("harness: all assertions passed");
