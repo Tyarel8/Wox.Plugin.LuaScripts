@@ -564,16 +564,45 @@ class LuaScriptsPlugin implements Plugin {
         return this.runSnippet(ctx, cfg, query, code);
       }
       case "reload": {
-        await this.rescan(ctx, true);
-        const items: Any[] = [
-          {
-            Title: `Reloaded: ${this.registry.scripts.length} script(s), ${this.registry.commands.length} command(s), ${this.registry.errors.length} error(s)`,
-            SubTitle: "Same listing as `lua list`",
-            Icon: { ImageType: "emoji", ImageData: "🔄" },
-          },
-        ];
-        items.push(...commandListing(deps, cfg, this.registry, []));
-        return { Results: items.slice(0, cfg.maxResults + 1) };
+        // Preview only: the forced rescan runs from the default action on
+        // Enter (a result with no Actions gets Wox's implicit Pin instead).
+        // The usual throttled auto-rescan in ensureRegistry still applies.
+        return {
+          Results: [
+            {
+              Title: "Reload Lua scripts",
+              SubTitle: "Press Enter to rescan script files now",
+              Icon: { ImageType: "emoji", ImageData: "🔄" },
+              Preview: {
+                PreviewType: "markdown",
+                PreviewData:
+                  `# Reload Lua scripts\n\nRescans the Wox data folder and the configured scripts folder, then shows the updated \`lua list\`.\n\nCurrently loaded: ${this.registry.scripts.length} script(s), ${this.registry.commands.length} command(s), ${this.registry.errors.length} error(s).\n\nScripts also reload automatically when files change (2 s throttle); this forces it immediately.`,
+              },
+              Actions: [
+                {
+                  Id: "reload_scripts",
+                  Type: "execute",
+                  Name: "Reload scripts",
+                  IsDefault: true,
+                  PreventHideAfterAction: true,
+                  Action: async (actionCtx: unknown) => {
+                    await this.rescan(actionCtx, true);
+                    await this.toast(
+                      actionCtx,
+                      `Reloaded: ${this.registry.scripts.length} script(s), ${this.registry.commands.length} command(s), ${this.registry.errors.length} error(s)`,
+                    );
+                    try {
+                      await this.api.ChangeQuery(actionCtx, {
+                        QueryType: "input",
+                        QueryText: "lua list",
+                      });
+                    } catch { /* ignore */ }
+                  },
+                },
+              ],
+            },
+          ],
+        };
       }
       case "open": {
         if (!cfg.scriptsDir) {
@@ -587,12 +616,24 @@ class LuaScriptsPlugin implements Plugin {
             ],
           };
         }
-        openFolderNative(cfg.scriptsDir);
+        const dir = cfg.scriptsDir;
         return {
           Results: [
             {
-              Title: `Opened ${cfg.scriptsDir}`,
+              Title: "Open scripts folder",
+              SubTitle: dir,
               Icon: { ImageType: "emoji", ImageData: "📁" },
+              Actions: [
+                {
+                  Id: "open_scripts_folder",
+                  Type: "execute",
+                  Name: "Open scripts folder",
+                  IsDefault: true,
+                  Action: async () => {
+                    openFolderNative(dir);
+                  },
+                },
+              ],
             },
           ],
         };

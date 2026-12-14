@@ -212,6 +212,35 @@ for (let i = 0; i < 2; i++) {
   assert.equal(res.Results[0]?.Title, "n=1", "non-persist locals reset per query");
 }
 
+// lua reload: query only previews; Enter performs the forced rescan
+{
+  const toastBefore = calls.toast.length;
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "reload", RawQuery: "lua reload",
+  });
+  assert.equal(res.Results[0]?.Title, "Reload Lua scripts", "reload query previews without reloading");
+  const reloadAction = res.Results[0]?.Actions?.find((a) => a.IsDefault) ?? res.Results[0]?.Actions?.[0];
+  assert.equal(reloadAction?.Name, "Reload scripts", "reload default action is Reload (not Pin)");
+  assert.equal(calls.toast.length, toastBefore, "reload query does not reload/toast eagerly");
+  await reloadAction.Action(ctx, {});
+  assert.ok(
+    calls.toast.length > toastBefore && /Reloaded:/.test(calls.toast.at(-1)?.Message ?? ""),
+    "reload action toasts counts",
+  );
+  assert.equal(calls.changeQuery.at(-1)?.QueryText, "lua list", "reload action shows updated list");
+}
+
+// lua open: query only previews; Enter opens the folder (action not invoked here)
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "lua", Command: "", Search: "open", RawQuery: "lua open",
+});
+assert.equal(res.Results[0]?.Title, "Open scripts folder", "open query previews without opening");
+assert.equal(
+  res.Results[0]?.Actions?.find((a) => a.IsDefault)?.Name,
+  "Open scripts folder",
+  "open default action opens folder (not Pin)",
+);
+
 // ease helpers: script_dir/relative fs, plain-table JSON decode,
 // fetch_json errors, cache JSON, wox.util, q:refinement
 res = await queryFn(ctx, {
