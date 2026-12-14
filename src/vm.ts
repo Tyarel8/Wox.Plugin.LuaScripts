@@ -25,6 +25,13 @@ export interface RunState {
   command: string;
   envJson: Record<string, unknown> | null;
   budgetMs: number;
+  /**
+   * Opt-in engine pooling (specs with `persist = true`): when set, the
+   * invocation runs on a pooled, long-lived engine keyed by this value
+   * (plus a hash of the require() sources) instead of a fresh VM, so
+   * `wox.persist` state survives between invocations. Undefined = fresh VM.
+   */
+  poolKey?: string;
 }
 
 export interface HostContext {
@@ -47,6 +54,82 @@ export interface HostContext {
 const FACTORY = new LuaFactory(path.join(__dirname, "glue.wasm"));
 const PRELUDE_PATH = path.join(__dirname, "prelude.lua");
 const PRELUDE = fs.readFileSync(PRELUDE_PATH, "utf-8");
+
+// ---------------------------------------------------------------------------
+// Engine pool (opt-in, per-script): pooled engines stay alive between
+// invocations so `wox.persist` warm state (e.g. a decoded+indexed data set)
+// survives. Invocations on one engine are serialized through `queue`
+// because the host context and command registry are per-call globals that
+// the prelude resets on every prepare. Entries are evicted (closed) on
+// timeout/Lua error, when the key changes (script or require() source
+// changed), after POOL_MAX_USES calls, or LRU-style past POOL_MAX_ENGINES.
+
+const POOL_MAX_ENGINES = 8;
+const POOL_MAX_USES = 500;
+
+interface PooledEngine {
+  key: string;
+  engine?: LuaEngine;
+  enginePromise?: Promise<LuaEngine>;
+  queue: Promise<unknown>;
+  busy: boolean;
+  pending: number;
+  uses: number;
+}
+
+const ENGINE_POOL = new Map<string, PooledEngine>();
+
+/** FNV-1a over sorted require() sources, so sibling edits bust the pool. */
+function hashSources(sources: Map<string, string>): string {
+  let h = 0x811c9dc5;
+  const mix = (s: string) => {
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+  };
+  for (const key of [...sources.keys()].sort()) {
+    mix(key);
+    mix(sources.get(key) ?? "");
+  }
+  return h.toString(36);
+}
+
+function effectivePoolKey(state: RunState): string {
+  return `${state.poolKey}|${hashSources(state.requireSources)}`;
+}
+
+function closeEngineQuietly(engine: LuaEngine | undefined): void {
+  try {
+    engine?.global?.close?.();
+  } catch {
+    /* already closed */
+  }
+}
+
+function evictPooled(entry: PooledEngine): void {
+  if (ENGINE_POOL.get(entry.key) === entry) ENGINE_POOL.delete(entry.key);
+  closeEngineQuietly(entry.engine);
+  entry.engine = undefined;
+  entry.enginePromise
+    ?.then((e) => closeEngineQuietly(e))
+    .catch(() => undefined);
+}
+
+/** Close least-recently-used idle engines until there is room for one more. */
+function prunePool(): void {
+  while (ENGINE_POOL.size >= POOL_MAX_ENGINES) {
+    let evicted = false;
+    for (const entry of ENGINE_POOL.values()) {
+      if (!entry.busy && entry.pending === 0) {
+        evictPooled(entry);
+        evicted = true;
+        break;
+      }
+    }
+    if (!evicted) return; // everything busy/queued; allow temporary growth
+  }
+}
 
 export const GLOBAL_HOOKS = [
   "on_tick",
@@ -168,10 +251,7 @@ interface EngineSetup {
   invoke: (target: any, args: any) => Promise<any>;
 }
 
-async function setup(
-  state: RunState,
-  registerHost: (engine: LuaEngine, host: HostContext) => void,
-): Promise<EngineSetup> {
+async function createEngine(): Promise<LuaEngine> {
   const engine = await FACTORY.createEngine({
     openStandardLibs: true,
     injectObjects: true,
@@ -181,9 +261,32 @@ async function setup(
   } catch {
     /* older wasmoon without the setter */
   }
+  return engine;
+}
+
+/**
+ * Per-invocation preparation: bind this call's host context, then re-run
+ * the prelude so `wox.*` wrappers capture the fresh host functions and the
+ * command registry (`__wox_commands`) resets. `__wox_persist` intentionally
+ * survives prelude re-runs (see prelude.lua) — that is the pooling payoff.
+ */
+async function prepareEngine(
+  engine: LuaEngine,
+  state: RunState,
+  registerHost: (engine: LuaEngine, host: HostContext) => void,
+): Promise<EngineSetup["invoke"]> {
   registerHost(engine, state.host);
   await engine.doString(PRELUDE);
-  return { engine, invoke: engine.global.get("__invoke") as EngineSetup["invoke"] };
+  return engine.global.get("__invoke") as EngineSetup["invoke"];
+}
+
+async function setup(
+  state: RunState,
+  registerHost: (engine: LuaEngine, host: HostContext) => void,
+): Promise<EngineSetup> {
+  const engine = await createEngine();
+  const invoke = await prepareEngine(engine, state, registerHost);
+  return { engine, invoke };
 }
 
 /**
@@ -263,6 +366,7 @@ export async function callInScript(
   target: Target,
   args: unknown[],
 ): Promise<unknown> {
+  if (state.poolKey) return callPooled(state, registerHost, target, args);
   const { engine, invoke } = await setup(state, registerHost);
   try {
     const run = (async () => {
@@ -280,6 +384,82 @@ export async function callInScript(
       /* already closed by timeout */
     }
   }
+}
+
+/**
+ * Pooled invocation: serialize onto the script's long-lived engine, prepare
+ * it with this call's host context, run chunk + target, keep the engine for
+ * the next call. Any failure (timeout closes the engine mid-run; a Lua
+ * error can leave globals half-mutated) evicts the entry so the next call
+ * starts clean — warm state is a cache, never correctness state.
+ */
+async function callPooled(
+  state: RunState,
+  registerHost: (engine: LuaEngine, host: HostContext) => void,
+  target: Target,
+  args: unknown[],
+): Promise<unknown> {
+  const key = effectivePoolKey(state);
+  let entry = ENGINE_POOL.get(key);
+  if (!entry) {
+    prunePool();
+    const enginePromise = createEngine();
+    // Avoid an unhandled rejection if creation ever fails before use.
+    enginePromise.catch(() => undefined);
+    entry = {
+      key,
+      enginePromise,
+      queue: Promise.resolve(),
+      busy: false,
+      pending: 0,
+      uses: 0,
+    };
+    ENGINE_POOL.set(key, entry);
+  }
+  const pooled: PooledEngine = entry;
+  pooled.pending++;
+  const task = pooled.queue.then(async () => {
+    pooled.busy = true;
+    // LRU touch: re-insert as most-recently-used.
+    if (ENGINE_POOL.get(key) === pooled) {
+      ENGINE_POOL.delete(key);
+      ENGINE_POOL.set(key, pooled);
+    }
+    try {
+      if (!pooled.engine) {
+        pooled.engine = await pooled.enginePromise!;
+        pooled.enginePromise = undefined;
+      }
+      if (pooled.uses >= POOL_MAX_USES) {
+        closeEngineQuietly(pooled.engine);
+        pooled.engine = await createEngine();
+        pooled.uses = 0;
+      }
+      const engine = pooled.engine;
+      const invoke = await prepareEngine(engine, state, registerHost);
+      pooled.uses++;
+      const run = (async () => {
+        await runUserChunk(engine, state);
+        return invoke(targetToLua(target), args);
+      })();
+      const result = await withTimeout(run, state.budgetMs, () => {
+        closeEngineQuietly(engine);
+      }, state.label);
+      return toPlain(result);
+    } catch (e) {
+      evictPooled(pooled);
+      throw new Error(`${state.label}: ${errorMessage(e)}`);
+    } finally {
+      pooled.busy = false;
+      pooled.pending--;
+    }
+  });
+  // Keep the chain alive for the next caller regardless of this outcome.
+  pooled.queue = task.then(
+    () => undefined,
+    () => undefined,
+  );
+  return task;
 }
 
 /** Run a bare chunk and return its return value (used for snippet support). */

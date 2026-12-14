@@ -10,7 +10,7 @@
   "Name": "i18n:plugin_name",
   "Description": "i18n:plugin_description",
   "Author": "Tyarel8",
-  "Version": "1.1.0",
+  "Version": "1.2.0",
   "MinWoxVersion": "2.5.2",
   "Runtime": "nodejs",
   "Entry": "index.js",

@@ -22,6 +22,7 @@ export interface CommandMeta {
   global: boolean;
   hidden: boolean;
   match_exact: boolean;
+  persist: boolean;
   scriptId: string;
   scriptLabel: string;
   hasOnQuery: boolean;
@@ -115,6 +116,7 @@ function parseMeta(spec: Record<string, unknown>, script: DiscoveredScript): Com
     global: spec.global === true,
     hidden: spec.hidden === true,
     match_exact: spec.match_exact === true || spec.exact === true,
+    persist: spec.persist === true,
     scriptId: script.id,
     scriptLabel: script.stem,
     hasOnQuery: isFn(spec.on_query),

@@ -16,6 +16,8 @@ export interface Invocation {
   queryJson: Record<string, unknown>;
   envJson: Record<string, unknown>;
   boostScore: number;
+  /** Engine-pool key for persist=true scripts, carried into action payloads. */
+  poolKey?: string;
 }
 
 export interface ResultDeps {
@@ -214,6 +216,7 @@ function buildAction(
     source: inv.source,
     label: inv.label,
     script_id: inv.scriptId,
+    ...(inv.poolKey ? { pool_key: inv.poolKey } : {}),
     command: inv.command,
     data: resultData,
     query: inv.queryJson,
@@ -806,6 +809,7 @@ return {
   icon = "🐙",                 -- emoji, or { type = "url", data = "…" }
   global = true,               -- also callable without the \`lua\` prefix
   match_exact = true,          -- only surface when the full name is typed
+  persist = true,              -- optional: pooled engine; wox.persist survives calls
 
   on_query = function(q)
     -- q.args (array), q:rest() (joined), q.search, q.raw_query,
@@ -875,6 +879,12 @@ extract the file's own OS icon — no image files needed.
 Scripts are reloaded automatically when files change (and with \`lua reload\`).
 Mutating \`wox.*\` calls are disabled while a script loads, so top-level code
 should only register commands.
+With \`persist = true\` in the spec, the script runs on a pooled long-lived
+engine and the \`wox.persist\` table survives between invocations — use it for
+warm caches built lazily (\`if not wox.persist.x then ... end\`) and clear
+entries yourself when the underlying data refreshes. It is a cache only: the
+engine is discarded on timeout/error/source change, so rebuild on demand.
+Without \`persist\`, every invocation is a fresh VM and \`wox.persist\` starts empty.
 `;
 
 export function helpResults(deps: BuiltinDeps): Any[] {

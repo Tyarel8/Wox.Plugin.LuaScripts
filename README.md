@@ -51,6 +51,7 @@ return {
                                 -- or { type = "url", data = "…" }
   global = true,                -- also trigger without the `lua` prefix
   match_exact = true,           -- only surface when the full name is typed (no fuzzy listing)
+  persist = true,               -- optional: pooled engine + wox.persist warm state (see below)
 
   on_query = function(q)
     -- q.args: word array · q:rest(): args joined by space
@@ -98,7 +99,9 @@ Result fields: `title` (required), `subtitle`, `icon`, `id`, `score`, `group` (s
 
 Action fields: `name` (required), `action`/`run`/`fn` (named Lua function in the command's `actions` table, or a global), `copy`, `open_url`/`url`, `change_query` (+ `refinements`), `refresh`, `toast`, `form`/`fields` (textbox/select/checkbox/password field specs), `default`, `prevent_hide`, `hotkey`, `icon`, `id`, `search_aliases`. Forms submit their values as `ctx.form`.
 
-Every invocation runs in a **fresh VM** (reloading the script source): actions are addressed by function name, and scripts should not rely on module-level mutable state surviving between keystrokes. Use `wox.data`, `wox.cache`, `wox.db`, or `wox.setting` for durable state.
+Every invocation runs in a **fresh VM** (reloading the script source) by default: actions are addressed by function name, and scripts should not rely on module-level mutable state surviving between keystrokes. Use `wox.data`, `wox.cache`, `wox.db`, or `wox.setting` for durable state.
+
+Scripts that re-process a large data set per keystroke (a decoded catalogue, say) can opt into an **engine pool** with `persist = true` in the spec. The script then runs on a long-lived engine (one per script, invocations serialized), the chunk still reloads per call — locals/upvalues reset as usual — but the `wox.persist` table survives: build warm caches lazily (`if not wox.persist.idx then … end`) and clear them yourself when the underlying data refreshes (e.g. in `on_tick`). Treat `wox.persist` purely as a cache: the engine is discarded on timeout, Lua error, source/`require()` change, or after 500 uses (max 8 pooled engines), so anything there must be rebuildable from `wox.data`/`wox.cache` on demand. Only rely on `wox.persist` for surviving state — other globals a pooled script sets may linger until the engine is recycled.
 
 ### The `wox.*` API
 
@@ -120,7 +123,7 @@ Full Lua 5.4 (wasmoon): the complete standard library including `string` pattern
 
 Deliberately removed: `io`, `debug`, `dofile`/`loadfile`, `package.loadlib`, `os.getenv`, `os.exit`. File access goes through `wox.fs`/`wox.data`; process execution through `wox.exec`/`wox.spawn` (`os.execute` forwards to `wox.exec`).
 
-Host calls from Lua look synchronous: the prelude awaits the underlying async host functions transparently (wasmoon coroutine wrapper), so scripts never deal with promises. Each invocation gets a fresh VM (~1 ms to create) and is bounded by a wall-clock budget (`maxExecMs` setting, default 2 s) enforced by killing the engine on timeout.
+Host calls from Lua look synchronous: the prelude awaits the underlying async host functions transparently (wasmoon coroutine wrapper), so scripts never deal with promises. Each invocation gets a fresh VM (~1 ms to create; pooled engines for `persist = true` scripts are re-prepared instead) and is bounded by a wall-clock budget (`maxExecMs` setting, default 2 s) enforced by killing the engine on timeout.
 
 ## PluginTools and cross-plugin actions
 

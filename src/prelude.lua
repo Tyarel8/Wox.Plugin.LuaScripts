@@ -42,6 +42,12 @@ end
 
 wox = { version = "1.0.0" }
 
+-- Opt-in persistent state: __wox_persist survives prelude re-runs on pooled
+-- engines (specs with persist = true; see vm.ts). Store warm caches here
+-- (e.g. wox.persist.bangs = {...}); everything else still resets per call.
+__wox_persist = __wox_persist or {}
+wox.persist = __wox_persist
+
 -- logging / translation ------------------------------------------------------
 wox.log = A(__host_log)
 wox.log_info = function(msg)

@@ -24,6 +24,42 @@ fs.writeFileSync(
   end,
 }`,
 );
+fs.writeFileSync(
+  path.join(scriptsDir, "persisttest.lua"),
+  `return {
+  name = "persisttest",
+  description = "persist probe",
+  persist = true,
+  on_query = function(q)
+    wox.persist.n = (wox.persist.n or 0) + 1
+    return { { title = "n=" .. wox.persist.n, copy = "x" } }
+  end,
+}`,
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "persistother.lua"),
+  `return {
+  name = "persistother",
+  description = "persist probe (second script)",
+  persist = true,
+  on_query = function(q)
+    wox.persist.n = (wox.persist.n or 0) + 1
+    return { { title = "n=" .. wox.persist.n, copy = "x" } }
+  end,
+}`,
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "localtest.lua"),
+  `local n = 0
+return {
+  name = "localtest",
+  description = "non-persist probe",
+  on_query = function(q)
+    n = n + 1
+    return { { title = "n=" .. n, copy = "x" } }
+  end,
+}`,
+);
 
 const calls = { toast: [], copy: [], log: [], changeQuery: [] };
 const fakeApi = {
@@ -108,5 +144,29 @@ assert.ok(
   res.Results.some((r) => String(r.Title).includes("ok42") && String(r.Title).includes("time=true")),
   `exec+os.time output present, got ${JSON.stringify(res.Results?.[0]?.Title)}`,
 );
+
+// persist=true: wox.persist survives across queries (pooled engine)
+for (const expected of [1, 2, 3]) {
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "persisttest", RawQuery: "lua persisttest",
+  });
+  assert.equal(res.Results[0]?.Title, `n=${expected}`, "persist counter survives queries");
+}
+
+// a second persist script gets its own pool (counter starts at 1)
+for (const expected of [1, 2]) {
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "persistother", RawQuery: "lua persistother",
+  });
+  assert.equal(res.Results[0]?.Title, `n=${expected}`, "second persist script has its own pool");
+}
+
+// non-persist: chunk locals still reset on every invocation
+for (let i = 0; i < 2; i++) {
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "localtest", RawQuery: "lua localtest",
+  });
+  assert.equal(res.Results[0]?.Title, "n=1", "non-persist locals reset per query");
+}
 
 console.log("harness: all assertions passed");
