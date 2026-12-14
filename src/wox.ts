@@ -290,6 +290,7 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
   });
 
   // sync helpers -------------------------------------------------------------
+  g.set("__wox_script_dir", host.scriptDir ?? "");
   reg("__host_now", () => Date.now());
   reg("__host_env", () => host.envJson ?? {});
   reg("__host_plugin_dir", () => runtime.pluginDir);

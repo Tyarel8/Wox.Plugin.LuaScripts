@@ -7,6 +7,7 @@ import {
   emptyRegistry,
   findCommand,
   findGlobalCommand,
+  scriptDirOf,
   type Registry,
 } from "./discover";
 import {
@@ -124,6 +125,9 @@ class LuaScriptsPlugin implements Plugin {
     command: string,
     envJson: Record<string, unknown> | null,
   ): HostContext {
+    const script =
+      this.registry.scripts.find((s) => s.stem === label) ??
+      this.registry.scripts.find((s) => s.id === label);
     return {
       api: this.api,
       ctx,
@@ -137,6 +141,7 @@ class LuaScriptsPlugin implements Plugin {
       platform: this.platform,
       dataDir: this.dataDir,
       cacheDir: this.cacheDir,
+      scriptDir: script ? scriptDirOf(script, this.dataDir) : "",
     };
   }
 
@@ -415,7 +420,7 @@ class LuaScriptsPlugin implements Plugin {
     fullInput: string,
     trigger: string,
     meta: { name: string; persist?: boolean },
-    script: { source: string; stem: string; id: string; fingerprint: string },
+    script: { source: string; stem: string; id: string; fingerprint: string; path: string },
   ): Promise<Any> {
     const { queryJson, envJson } = this.queryTables(query, commandWord, argsStr, fullInput, trigger);
     const poolKey = meta.persist ? this.scriptPoolKey(script) : undefined;
@@ -423,6 +428,7 @@ class LuaScriptsPlugin implements Plugin {
       source: script.source,
       label: script.stem,
       scriptId: script.id,
+      scriptDir: scriptDirOf(script, this.dataDir),
       command: meta.name,
       queryJson,
       envJson,
@@ -923,6 +929,7 @@ class LuaScriptsPlugin implements Plugin {
       source: script.source,
       label: script.stem,
       scriptId: script.id,
+      scriptDir: scriptDirOf(script, this.dataDir),
       command,
       queryJson,
       envJson,

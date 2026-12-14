@@ -91,6 +91,22 @@ wox.cache = {
 	write = A(__host_cache_write),
 	delete = A(__host_cache_delete),
 }
+-- JSON convenience: read_json returns nil (plus error) when missing/corrupt
+-- instead of raising; write_json encodes then writes.
+wox.cache.read_json = function(key)
+	local r = wox.cache.read(key)
+	if not r or not r.found then
+		return nil
+	end
+	local ok, v = pcall(wox.json.decode, r.data)
+	if not ok then
+		return nil, v
+	end
+	return v
+end
+wox.cache.write_json = function(key, value)
+	return wox.cache.write(key, wox.json.encode(value))
+end
 wox.data = {
 	read = A(__host_data_read),
 	write = A(__host_data_write),
@@ -110,6 +126,38 @@ wox.http = {
 	fetch = A(__host_http_fetch),
 	fetch_batch = A(__host_http_fetch_batch),
 }
+-- fetch + JSON-decode in one call. Accepts a URL string or a fetch request
+-- table (extra opts fields are merged in). On failure returns nil, err.
+wox.http.fetch_json = function(url, opts)
+	local req = {}
+	if type(url) == "table" then
+		for k, v in pairs(url) do
+			req[k] = v
+		end
+	else
+		req.url = url
+	end
+	if opts then
+		for k, v in pairs(opts) do
+			req[k] = v
+		end
+	end
+	local res = wox.http.fetch(req)
+	if not res or not res.success then
+		local detail = (res and res.err_msg and res.err_msg ~= "" and res.err_msg)
+			or (res and res.err_code) or "fetch failed"
+		return nil, "network error: " .. tostring(detail)
+	end
+	local status = res.status_code or 0
+	if status < 200 or status >= 300 then
+		return nil, "HTTP " .. tostring(status)
+	end
+	local ok, data = pcall(wox.json.decode, res.body or "")
+	if not ok then
+		return nil, "invalid JSON: " .. tostring(data)
+	end
+	return data
+end
 wox.net = {
 	request_permission = A(__host_net_request_permission),
 	list_permissions = A(__host_net_list_permissions),
@@ -128,10 +176,48 @@ wox.archive = {
 }
 
 -- filesystem (Node-backed, unrestricted) -------------------------------------
+-- Relative paths resolve against the running script's directory
+-- (__wox_script_dir, set by the host per invocation; "" for snippets).
+local function resolve_script_path(p)
+	if type(p) ~= "string" or p == "" then
+		return p
+	end
+	local dir = __wox_script_dir
+	if not dir or dir == "" then
+		return p
+	end
+	if p:sub(1, 1) == "/" or p:sub(1, 1) == "\\" or p:match("^[%a]:") then
+		return p
+	end
+	return dir .. "/" .. p
+end
+
+local function with_resolved_path(req)
+	if type(req) ~= "table" or type(req.path) ~= "string" then
+		return req
+	end
+	local copy = {}
+	for k, v in pairs(req) do
+		copy[k] = v
+	end
+	copy.path = resolve_script_path(req.path)
+	return copy
+end
+
+local fs_list_dir = A(__host_fs_list_dir)
+local fs_stat = A(__host_fs_stat)
+local fs_read_file = A(__host_fs_read_file)
+
 wox.fs = {
-	list_dir = A(__host_fs_list_dir),
-	stat = A(__host_fs_stat),
-	read_file = A(__host_fs_read_file),
+	list_dir = function(req)
+		return fs_list_dir(with_resolved_path(req))
+	end,
+	stat = function(req)
+		return fs_stat(with_resolved_path(req))
+	end,
+	read_file = function(req)
+		return fs_read_file(with_resolved_path(req))
+	end,
 	open_folder = A(__host_fs_open_folder),
 	request_permission = A(__host_fs_request_permission),
 	list_permissions = A(__host_fs_list_permissions),
@@ -185,7 +271,118 @@ wox.window = {
 }
 
 -- sync host helpers ------------------------------------------------------------
-wox.json = { encode = __host_json_encode, decode = __host_json_decode }
+-- wasmoon surfaces JS arrays as userdata and objects as proxy tables;
+-- normalize decoded JSON into plain Lua tables so scripts can use
+-- #/ipairs/pairs uniformly (no type(v)=="userdata" checks needed).
+local function to_lua(v, depth)
+	depth = depth or 0
+	if depth > 100 then
+		return v
+	end
+	local t = type(v)
+	if t == "userdata" then
+		-- JS arrays report a length > 0; JS objects report #v == 0 (or
+		-- error) and enumerate via pairs(). Empty arrays land in the
+		-- object branch and become {} — fine either way.
+		local ok, len = pcall(function()
+			return #v
+		end)
+		if ok and type(len) == "number" and len > 0 then
+			local out = {}
+			for i = 1, len do
+				out[i] = to_lua(v[i], depth + 1)
+			end
+			return out
+		end
+		local out = {}
+		local ok2 = pcall(function()
+			for k, val in pairs(v) do
+				out[k] = to_lua(val, depth + 1)
+			end
+		end)
+		if ok2 then
+			return out
+		end
+		return v
+	end
+	if t == "table" then
+		local out = {}
+		for k, val in pairs(v) do
+			out[k] = to_lua(val, depth + 1)
+		end
+		return out
+	end
+	return v
+end
+
+wox.json = {
+	encode = __host_json_encode,
+	decode = function(s)
+		return to_lua(__host_json_decode(s))
+	end,
+	to_lua = to_lua,
+}
+
+-- Small string helpers scripts constantly reimplement.
+wox.util = {
+	trim = function(s)
+		return (tostring(s or ""):match("^%s*(.-)%s*$") or "")
+	end,
+	percent_encode = function(s, space_to_plus)
+		return (tostring(s):gsub("[^%w%-%_%.~]", function(c)
+			if c == " " and space_to_plus then
+				return "+"
+			end
+			return string.format("%%%02X", string.byte(c))
+		end))
+	end,
+	contains = function(s, needle)
+		return tostring(s):find(needle, 1, true) ~= nil
+	end,
+	starts_with = function(s, prefix)
+		return tostring(s):sub(1, #prefix) == prefix
+	end,
+	ends_with = function(s, suffix)
+		return suffix == "" or tostring(s):sub(-#suffix) == suffix
+	end,
+	replace_all = function(s, needle, repl)
+		s = tostring(s)
+		if needle == "" then
+			return s
+		end
+		local out, pos = {}, 1
+		while true do
+			local st, en = s:find(needle, pos, true)
+			if not st then
+				out[#out + 1] = s:sub(pos)
+				break
+			end
+			out[#out + 1] = s:sub(pos, st - 1)
+			out[#out + 1] = repl
+			pos = en + 1
+		end
+		return table.concat(out)
+	end,
+	split = function(s, sep)
+		s = tostring(s)
+		local out = {}
+		if sep == "" or sep == nil then
+			out[1] = s
+			return out
+		end
+		local pos = 1
+		while true do
+			local st, en = s:find(sep, pos, true)
+			if not st then
+				out[#out + 1] = s:sub(pos)
+				break
+			end
+			out[#out + 1] = s:sub(pos, st - 1)
+			pos = en + 1
+		end
+		return out
+	end,
+}
 wox.exec = __host_exec
 wox.spawn = __host_spawn
 wox.now = __host_now
@@ -197,6 +394,9 @@ wox.env = function()
 end
 wox.plugin_dir = function()
 	return __host_plugin_dir()
+end
+wox.script_dir = function()
+	return __wox_script_dir or ""
 end
 wox.platform = function()
 	return __host_platform()
@@ -267,6 +467,19 @@ wox_query_mt = {
 		rest = function(self, sep)
 			return table.concat(self.args, sep or " ")
 		end,
+		-- Refinement values arrive as a string or an array depending on
+		-- the host/UI; this always returns the first value (or "").
+		refinement = function(self, id)
+			local refs = self.refinements
+			if not refs then
+				return ""
+			end
+			local v = refs[id]
+			if type(v) == "table" or type(v) == "userdata" then
+				return v[1] or ""
+			end
+			return v or ""
+		end,
 	},
 }
 
@@ -335,14 +548,56 @@ local function find_fn(target)
 	return nil
 end
 
+-- The query arrives as a wasmoon JS-object proxy whose metatable is
+-- protected, so setmetatable() on it is a no-op (q:rest()/q:arg() never
+-- land). Copy into a plain table (converting args/refinements along the
+-- way) and attach the helpers there instead.
+local function attach_query(q)
+	local t = type(q)
+	if t ~= "table" and t ~= "userdata" then
+		return q
+	end
+	local plain = {}
+	local count = 0
+	local ok = pcall(function()
+		for k, v in pairs(q) do
+			plain[k] = v
+			count = count + 1
+		end
+	end)
+	if not ok or count == 0 then
+		return q
+	end
+	if plain.args ~= nil then
+		plain.args = to_lua(plain.args)
+	end
+	if plain.refinements ~= nil then
+		plain.refinements = to_lua(plain.refinements)
+	end
+	return setmetatable(plain, wox_query_mt)
+end
+
+-- Call f with a rebuilt Lua args array whose first element is the
+-- plain query table (assigning into the JS args array does not stick).
+local function call_with_query(f, args)
+	local call_args = {}
+	local ok = pcall(function()
+		for i, v in ipairs(args) do
+			call_args[i] = v
+		end
+	end)
+	if not ok or call_args[1] == nil then
+		return f(table.unpack(args or {}))
+	end
+	call_args[1] = attach_query(call_args[1])
+	return f(table.unpack(call_args))
+end
+
 __invoke = async_helper(function(target, args)
 	if target.kind == "snippet" then
 		local f = find_fn({ field = "on_query" }) or find_fn({ field = "main" })
 		if f then
-			if args and args[1] and type(args[1]) == "table" then
-				setmetatable(args[1], wox_query_mt)
-			end
-			return f(table.unpack(args or {}))
+			return call_with_query(f, args)
 		end
 		return __chunk_return
 	end
@@ -350,8 +605,8 @@ __invoke = async_helper(function(target, args)
 	if not f then
 		error("script has no function '" .. tostring(target.field) .. "'")
 	end
-	if target.attach_query_mt and args and args[1] and type(args[1]) == "table" then
-		setmetatable(args[1], wox_query_mt)
+	if target.attach_query_mt and args and args[1] then
+		return call_with_query(f, args)
 	end
 	return f(table.unpack(args or {}))
 end)

@@ -49,6 +49,8 @@ export interface HostContext {
   platform: string;
   dataDir: string;
   cacheDir: string;
+  /** Directory containing the running script ("" for snippets/unknown). */
+  scriptDir: string;
 }
 
 const FACTORY = new LuaFactory(path.join(__dirname, "glue.wasm"));

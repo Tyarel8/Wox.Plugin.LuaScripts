@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { spawn } from "child_process";
 import type { CommandMeta, DiscoveredScript, Registry } from "./discover";
-import { visibleInListing } from "./discover";
+import { scriptDirOf, visibleInListing } from "./discover";
 import type { PluginSettings } from "./settings";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -12,6 +12,8 @@ export interface Invocation {
   source: string;
   label: string;
   scriptId: string;
+  /** Script's directory, for resolving relative icon paths. */
+  scriptDir?: string;
   command: string;
   queryJson: Record<string, unknown>;
   envJson: Record<string, unknown>;
@@ -49,12 +51,44 @@ function jbool(v: Any, k: string, def = false): boolean {
   return typeof v?.[k] === "boolean" ? v[k] : def;
 }
 
-export function imageFromSpec(v: unknown): Any | undefined {
+// Inline local icon files as base64 (mtime-cached): Wox resolves
+// "relative" paths against the plugin dir, not the script's folder, and
+// absolute-path icons can hit stale host image caches. Base64 always
+// renders. Oversized/missing files fall back to the resolved absolute path.
+const ICON_FILE_CACHE = new Map<string, { mtimeMs: number; data: string }>();
+const MAX_ICON_FILE_BYTES = 1024 * 1024;
+
+function readIconBase64(full: string): string | undefined {
+  try {
+    const st = fs.statSync(full);
+    if (!st.isFile() || st.size > MAX_ICON_FILE_BYTES) return undefined;
+    const hit = ICON_FILE_CACHE.get(full);
+    if (hit && hit.mtimeMs === st.mtimeMs) return hit.data;
+    const data = fs.readFileSync(full).toString("base64");
+    ICON_FILE_CACHE.set(full, { mtimeMs: st.mtimeMs, data });
+    return data;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveRelativeIcon(img: Any, baseDir?: string): Any {
+  if (!baseDir || !img || typeof img.ImageData !== "string") return img;
+  const isRelativeType = img.ImageType === "relative";
+  const isRelativePath = img.ImageType === "absolute" && !path.isAbsolute(img.ImageData);
+  if (!isRelativeType && !isRelativePath) return img;
+  const full = path.resolve(baseDir, img.ImageData);
+  const b64 = readIconBase64(full);
+  if (b64) return { ImageType: "base64", ImageData: b64 };
+  return { ImageType: "absolute", ImageData: full };
+}
+
+export function imageFromSpec(v: unknown, baseDir?: string): Any | undefined {
   if (typeof v === "string") {
     if (!v) return undefined;
     const prefix = (p: string, t: string) =>
       v.startsWith(p) ? { ImageType: t, ImageData: v.slice(p.length) } : undefined;
-    return (
+    const img =
       prefix("emoji:", "emoji") ??
       prefix("url:", "url") ??
       prefix("svg:", "svg") ??
@@ -63,8 +97,8 @@ export function imageFromSpec(v: unknown): Any | undefined {
       prefix("theme:", "theme") ??
       prefix("base64:", "base64") ??
       prefix("fileicon:", "fileicon") ??
-      prefix("filetypeicon:", "filetypeicon") ?? { ImageType: "emoji", ImageData: v }
-    );
+      prefix("filetypeicon:", "filetypeicon") ?? { ImageType: "emoji", ImageData: v };
+    return resolveRelativeIcon(img, baseDir);
   }
   if (v && typeof v === "object" && !Array.isArray(v)) {
     const o = v as Record<string, unknown>;
@@ -74,12 +108,15 @@ export function imageFromSpec(v: unknown): Any | undefined {
       joptStr(o, "svg") ?? joptStr(o, "path") ?? "";
     if (!data && !ty) return undefined;
     const known = ["emoji", "url", "svg", "absolute", "relative", "theme", "base64", "fileicon", "filetypeicon"];
-    return { ImageType: known.includes(ty) ? ty : "emoji", ImageData: data };
+    return resolveRelativeIcon(
+      { ImageType: known.includes(ty) ? ty : "emoji", ImageData: data },
+      baseDir,
+    );
   }
   return undefined;
 }
 
-export function previewFromSpec(v: unknown): Any | undefined {
+export function previewFromSpec(v: unknown, baseDir?: string): Any | undefined {
   if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
   const o = v as Record<string, unknown>;
   const ty = jstr(o, "type");
@@ -112,7 +149,7 @@ export function previewFromSpec(v: unknown): Any | undefined {
     preview.PreviewProperties = o.properties;
   }
   if (o.overlay !== undefined) {
-    const img = imageFromSpec(o.overlay);
+    const img = imageFromSpec(o.overlay, baseDir);
     if (img) preview.PreviewOverlayData = JSON.stringify(img);
   }
   const scroll = joptStr(o, "scroll_position") ?? joptStr(o, "scroll");
@@ -230,7 +267,7 @@ function buildAction(
 
   const id =
     joptStr(spec, "id") ?? `act-${idx}-${fnName ?? "builtin"}`;
-  const icon = spec.icon !== undefined ? imageFromSpec(spec.icon) : undefined;
+  const icon = spec.icon !== undefined ? imageFromSpec(spec.icon, inv.scriptDir) : undefined;
   const searchAliases = Array.isArray(spec.search_aliases)
     ? (spec.search_aliases as unknown[]).filter((x): x is string => typeof x === "string")
     : undefined;
@@ -276,7 +313,7 @@ function buildAction(
   };
 }
 
-function tailsFromSpec(spec: Record<string, unknown>): Any[] {
+function tailsFromSpec(spec: Record<string, unknown>, baseDir?: string): Any[] {
   if (!Array.isArray(spec.tails)) return [];
   const out: Any[] = [];
   for (const t of spec.tails as unknown[]) {
@@ -284,7 +321,7 @@ function tailsFromSpec(spec: Record<string, unknown>): Any[] {
       out.push({ Type: "text", Text: t });
     } else if (t && typeof t === "object") {
       const o = t as Record<string, unknown>;
-      const img = o.image !== undefined ? imageFromSpec(o.image) : undefined;
+      const img = o.image !== undefined ? imageFromSpec(o.image, baseDir) : undefined;
       if (img) {
         const tail: Any = { Type: "image", Image: img };
         if (typeof o.width === "number") tail.ImageWidth = o.width;
@@ -348,12 +385,12 @@ export function resultFromSpec(
     Id: id,
     Title: title,
     SubTitle: subtitle,
-    Icon: imageFromSpec(spec.icon) ?? { ImageType: "emoji", ImageData: "🌙" },
+    Icon: imageFromSpec(spec.icon, inv.scriptDir) ?? { ImageType: "emoji", ImageData: "🌙" },
     IconShowContainer: jbool(spec, "icon_show_container"),
     Score: typeof spec.score === "number" ? spec.score : 0,
     IdentityKey: identityKey,
     Actions: actions,
-    Tails: tailsFromSpec(spec),
+    Tails: tailsFromSpec(spec, inv.scriptDir),
     ContextData: resultData,
   };
   if (typeof spec.group === "string" && spec.group) {
@@ -368,7 +405,7 @@ export function resultFromSpec(
     }
   }
   if (spec.preview && typeof spec.preview === "object") {
-    const p = previewFromSpec(spec.preview);
+    const p = previewFromSpec(spec.preview, inv.scriptDir);
     if (p) {
       if (p.PreviewType === "woxview") {
         const inv2 = inv;
@@ -402,7 +439,7 @@ export function resultFromSpec(
   return result;
 }
 
-function refinementsFromSpec(v: unknown): Any[] {
+function refinementsFromSpec(v: unknown, baseDir?: string): Any[] {
   if (!Array.isArray(v)) return [];
   const out: Any[] = [];
   for (const r of v as Record<string, unknown>[]) {
@@ -415,7 +452,7 @@ function refinementsFromSpec(v: unknown): Any[] {
             Value: jstr(o, "value"),
             Title: jstr(o, "title") || jstr(o, "label"),
           };
-          const icon = o.icon !== undefined ? imageFromSpec(o.icon) : undefined;
+          const icon = o.icon !== undefined ? imageFromSpec(o.icon, baseDir) : undefined;
           if (icon) opt.Icon = icon;
           if (Array.isArray(o.keywords)) opt.Keywords = (o.keywords as unknown[]).filter((x) => typeof x === "string");
           if (typeof o.count === "number") opt.Count = o.count;
@@ -438,7 +475,7 @@ function refinementsFromSpec(v: unknown): Any[] {
   return out;
 }
 
-function layoutFromSpec(v: unknown): Any | undefined {
+function layoutFromSpec(v: unknown, baseDir?: string): Any | undefined {
   if (!v || typeof v !== "object") return undefined;
   const o = v as Record<string, unknown>;
   const layout: Any = {};
@@ -455,7 +492,7 @@ function layoutFromSpec(v: unknown): Any | undefined {
   const ratio = typeof o.preview_width_ratio === "number" ? o.preview_width_ratio
     : typeof o.result_preview_width_ratio === "number" ? o.result_preview_width_ratio : undefined;
   if (ratio !== undefined) layout.ResultPreviewWidthRatio = ratio;
-  const icon = o.icon !== undefined ? imageFromSpec(o.icon) : undefined;
+  const icon = o.icon !== undefined ? imageFromSpec(o.icon, baseDir) : undefined;
   if (icon) layout.Icon = icon;
   return layout;
 }
@@ -498,12 +535,12 @@ export function buildResponse(
     });
   }
   const response: Any = { Results: results };
-  const refinements = refinementsFromSpec(refinementsSpec);
+  const refinements = refinementsFromSpec(refinementsSpec, inv.scriptDir);
   if (refinements.length) response.Refinements = refinements;
-  const layout = layoutFromSpec(layoutSpec);
+  const layout = layoutFromSpec(layoutSpec, inv.scriptDir);
   if (layout) response.Layout = layout;
   if (previewSpec && typeof previewSpec === "object") {
-    const p = previewFromSpec(previewSpec);
+    const p = previewFromSpec(previewSpec, inv.scriptDir);
     if (p) {
       if (p.PreviewType === "woxview") {
         const inv2 = inv;
@@ -660,7 +697,7 @@ function commandResult(
     Id: `lua-cmd-${meta.name}`,
     Title: meta.aliases.length ? `${meta.name} (${meta.aliases.join(", ")})` : meta.name,
     SubTitle: subtitleParts.join(" · "),
-    Icon: imageFromSpec(meta.icon) ?? { ImageType: "emoji", ImageData: "🌙" },
+    Icon: imageFromSpec(meta.icon, scriptDirOf(script, deps.dataDir)) ?? { ImageType: "emoji", ImageData: "🌙" },
     IdentityKey: `lua:cmd:${meta.name}`,
     Group: `${script.stem}.lua`,
     GroupScore: 0,
@@ -853,7 +890,10 @@ Result fields: \`title\` (required), \`subtitle\`, \`icon\`, \`id\`, \`score\`,
 \`{ results = {…}, refinements = {…}, layout = {…}, plugin_preview = {…} }\`.
 
 Icons: \`{ type = "fileicon", data = "<path to exe/file>" }\` makes Wox
-extract the file's own OS icon — no image files needed.
+extract the file's own OS icon — no image files needed. Relative icon
+paths (\`{ type = "relative", data = "icon.png" }\`) resolve against the
+script's folder and are embedded as base64; \`wox.fs\` relative paths do
+the same (\`wox.script_dir()\`).
 
 ## The \`wox.*\` API (all of Wox, from Lua)
 
@@ -863,12 +903,16 @@ extract the file's own OS icon — no image files needed.
   \`wox.window.create/show/hide/close/set_options/content_*/get_bounds/save_file\`
 - Clipboard/launch: \`wox.copy\`, \`wox.open_url\`, \`wox.exec(cmd)\`, \`wox.spawn(exe, args)\`
 - Network: \`wox.http.fetch{…}\`, \`wox.http.fetch_batch{…}\`,
-  \`wox.download.start{…}\` (with \`on_progress\` hook), \`wox.archive.open/read_next/close\`
-- Files: \`wox.fs.list_dir/stat/read_file/open_folder/…\`,
-  \`wox.data.read/write/delete/list/copy_to\` (private durable storage),
-  \`wox.cache.read/write/delete\`
+  \`wox.http.fetch_json(url)\` (decoded, or nil+err), \`wox.download.start{…}\`
+  (with \`on_progress\` hook), \`wox.archive.open/read_next/close\`
+- Files: \`wox.fs.list_dir/stat/read_file/open_folder/…\` (relative paths
+  resolve against the script folder), \`wox.data.read/write/delete/list/copy_to\`,
+  \`wox.cache.read/write/delete\`, \`wox.cache.read_json/write_json\`
 - State: \`wox.setting.get/set/list/set_many\`, \`wox.db.exec/query/delete/rename\`
   (private SQLite), \`wox.match(query, candidates)\`, \`wox.json.encode/decode\`
+  (decode returns plain Lua tables), \`wox.json.to_lua(v)\`,
+  \`wox.util.trim/percent_encode/replace_all/contains/starts_with/ends_with/split\`,
+  \`q:refinement(id)\`
 - Time/misc: \`wox.alarm.create/clear/get/list/clear_all\`,
   \`wox.audio.play/effect/control/state\`, \`wox.keep_alive_acquire/release\`,
   \`wox.now()\`, \`wox.env()\`, \`wox.log(level, msg)\`

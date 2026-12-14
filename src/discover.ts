@@ -46,6 +46,13 @@ export interface Registry {
   scriptsDir: string;
 }
 
+/** Filesystem directory a script lives in (basis for relative paths/icons). */
+export function scriptDirOf(script: { path: string; id: string }, dataDir: string): string {
+  if (script.path) return path.dirname(script.path);
+  if (script.id.startsWith("data:")) return path.join(dataDir, "scripts");
+  return "";
+}
+
 export function emptyRegistry(): Registry {
   return { scripts: [], commands: [], errors: [], globalHooks: new Map(), scannedAtMs: 0, scriptsDir: "" };
 }
@@ -261,6 +268,7 @@ export async function discover(deps: DiscoverDeps): Promise<Registry> {
       platform: deps.platform,
       dataDir,
       cacheDir: deps.cacheDir,
+      scriptDir: scriptDirOf(script, dataDir),
     };
     runtime.api = deps.api;
     try {

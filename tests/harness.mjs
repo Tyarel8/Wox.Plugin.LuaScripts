@@ -60,6 +60,49 @@ return {
   end,
 }`,
 );
+fs.writeFileSync(path.join(scriptsDir, "helper-data.txt"), "sibling-ok");
+fs.writeFileSync(
+  path.join(scriptsDir, "helper-icon.png"),
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+    "base64",
+  ),
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "helpertest.lua"),
+  `return {
+  name = "helpertest",
+  description = "ease helpers probe",
+  icon = { type = "relative", data = "helper-icon.png" },
+  on_query = function(q)
+    local dir_ok = wox.script_dir():find("scripts%-src") ~= nil
+    local r = wox.fs.read_file({ path = "helper-data.txt" })
+    local file_ok = r ~= nil and r.success and r.data == "sibling-ok"
+    local d = wox.json.decode('{"a":[1,2,{"b":true}],"o":{"x":[3]}}')
+    local json_ok = type(d.a) == "table" and d.a[2] == 2 and type(d.a[3]) == "table"
+      and d.a[3].b == true and type(d.o.x) == "table" and d.o.x[1] == 3
+    local fv, ferr = wox.http.fetch_json("http://127.0.0.1:1/nope", { timeout_ms = 300 })
+    local fetch_ok = fv == nil and ferr ~= nil
+    wox.cache.write_json("helpertest/k.json", { n = 42, arr = { 1, 2 } })
+    local back = wox.cache.read_json("helpertest/k.json")
+    local cache_ok = back ~= nil and back.n == 42 and type(back.arr) == "table" and back.arr[2] == 2
+    local util_ok = wox.util.percent_encode("a b+c~d%") == "a%20b%2Bc~d%25"
+      and wox.util.percent_encode("a b", true) == "a+b"
+      and wox.util.trim("  x ") == "x"
+      and wox.util.replace_all("a-b-a", "a", "z") == "z-b-z"
+      and wox.util.contains("hello", "ell")
+      and wox.util.starts_with("hello", "he") and wox.util.ends_with("hello", "lo")
+      and wox.util.split("a,b,,c", ",")[4] == "c"
+    local ref_ok = q:refinement("category") == ""
+    local rest_ok = q:rest() == "" and q:arg(1) == nil
+    local function b(x) return x and "1" or "0" end
+    local title = "dir=" .. b(dir_ok) .. " file=" .. b(file_ok) .. " json=" .. b(json_ok)
+      .. " fetch=" .. b(fetch_ok) .. " cache=" .. b(cache_ok) .. " util=" .. b(util_ok)
+      .. " ref=" .. b(ref_ok) .. " rest=" .. b(rest_ok)
+    return { { title = title, copy = "x", icon = { type = "relative", data = "helper-icon.png" } } }
+  end,
+}`,
+);
 
 const calls = { toast: [], copy: [], log: [], changeQuery: [] };
 const fakeApi = {
@@ -168,5 +211,30 @@ for (let i = 0; i < 2; i++) {
   });
   assert.equal(res.Results[0]?.Title, "n=1", "non-persist locals reset per query");
 }
+
+// ease helpers: script_dir/relative fs, plain-table JSON decode,
+// fetch_json errors, cache JSON, wox.util, q:refinement
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "lua", Command: "", Search: "helpertest", RawQuery: "lua helpertest",
+});
+assert.equal(
+  res.Results[0]?.Title,
+  "dir=1 file=1 json=1 fetch=1 cache=1 util=1 ref=1 rest=1",
+  `ease helpers probe, got ${res.Results[0]?.Title} / ${res.Results[0]?.SubTitle}`,
+);
+const helperIcon = res.Results[0]?.Icon;
+assert.equal(helperIcon?.ImageType, "base64", "relative result icon embedded as base64");
+assert.ok(
+  Buffer.from(helperIcon.ImageData, "base64").subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])),
+  "relative icon carries PNG bytes",
+);
+
+// command listing: spec icon relative path resolves against the script folder
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "lua", Command: "", Search: "helpert", RawQuery: "lua helpert",
+});
+const listing = res.Results.find((r) => r.Title === "helpertest");
+assert.ok(listing, "listing shows helpertest");
+assert.equal(listing.Icon?.ImageType, "base64", "listing icon embedded from relative path");
 
 console.log("harness: all assertions passed");
