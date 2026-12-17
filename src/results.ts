@@ -650,6 +650,18 @@ export function commandListing(
   return items;
 }
 
+function commandSubtitle(meta: CommandMeta, script: DiscoveredScript): string {
+  const subtitleParts: string[] = [];
+  if (meta.description) subtitleParts.push(meta.description);
+  if (meta.global) subtitleParts.push(`global: \`${meta.name} …\``);
+  subtitleParts.push(`${script.stem} (${script.origin})`);
+  return subtitleParts.join(" · ");
+}
+
+function commandPreviewData(meta: CommandMeta, script: DiscoveredScript): string {
+  return `# ${meta.name}\n\n${meta.description || "No description."}\n\n- Script: \`${script.stem}.lua\` (${script.origin})\n- Global: ${meta.global ? "yes" : "no"}\n- match_exact: ${meta.match_exact ? "yes" : "no"}`;
+}
+
 function commandResult(
   deps: BuiltinDeps,
   cfg: PluginSettings,
@@ -689,14 +701,10 @@ function commandResult(
       },
     });
   }
-  const subtitleParts: string[] = [];
-  if (meta.description) subtitleParts.push(meta.description);
-  if (meta.global) subtitleParts.push(`global: \`${meta.name} …\``);
-  subtitleParts.push(`${script.stem} (${script.origin})`);
   return {
     Id: `lua-cmd-${meta.name}`,
     Title: meta.aliases.length ? `${meta.name} (${meta.aliases.join(", ")})` : meta.name,
-    SubTitle: subtitleParts.join(" · "),
+    SubTitle: commandSubtitle(meta, script),
     Icon: imageFromSpec(meta.icon, scriptDirOf(script, deps.dataDir)) ?? { ImageType: "emoji", ImageData: "🌙" },
     IdentityKey: `lua:cmd:${meta.name}`,
     Group: `${script.stem}.lua`,
@@ -704,9 +712,91 @@ function commandResult(
     Actions: actions,
     Preview: {
       PreviewType: "markdown",
-      PreviewData: `# ${meta.name}\n\n${meta.description || "No description."}\n\n- Script: \`${script.stem}.lua\` (${script.origin})\n- Global: ${meta.global ? "yes" : "no"}\n- match_exact: ${meta.match_exact ? "yes" : "no"}`,
+      PreviewData: commandPreviewData(meta, script),
     },
   };
+}
+
+// --- global prefix completions -------------------------------------------
+//
+// While a global command's first word is still being typed, the exact-match
+// dispatch in index.ts finds nothing and the command is invisible — scripts
+// used to work around this with per-prefix aliases. Instead the host offers
+// matching global commands as completion rows here: no script code runs, so
+// there is no per-keystroke script cost, and Enter completes the typed word
+// into the scoped invocation (`swi…` -> `lua switchrs `), matching the
+// `lua` listing's Run command: scoped queries query only this plugin and
+// keep authored scores/previews, while bare global scores are clamped.
+
+/** Minimum typed prefix length for global completions (1-char prefixes are noise). */
+export const GLOBAL_PREFIX_MIN_LENGTH = 2;
+/** Completions finish the word being typed; they are not a browsing list. */
+const GLOBAL_PREFIX_MAX_COMPLETIONS = 10;
+
+function completionResult(deps: BuiltinDeps, meta: CommandMeta, script: DiscoveredScript): Any {
+  return {
+    Id: `lua-cmd-${meta.name}`,
+    Title: meta.name,
+    SubTitle: commandSubtitle(meta, script),
+    Icon: imageFromSpec(meta.icon, scriptDirOf(script, deps.dataDir)) ?? { ImageType: "emoji", ImageData: "🌙" },
+    // Same tier as an explicitly invoked command's results; Wox's global
+    // score clamp applies downstream regardless.
+    Score: 1000000,
+    IdentityKey: `lua:cmd:${meta.name}`,
+    Group: `${script.stem}.lua`,
+    GroupScore: 0,
+    Actions: [
+      {
+        Id: "complete_command",
+        Type: "execute",
+        Name: "Complete command",
+        IsDefault: true,
+        PreventHideAfterAction: true,
+        Action: async (ctx: unknown) => {
+          await deps.api.ChangeQuery(ctx, { QueryType: "input", QueryText: `lua ${meta.name} ` });
+        },
+      },
+      {
+        Id: "copy_name",
+        Type: "execute",
+        Name: "Copy command name",
+        Action: async (ctx: unknown) => {
+          await deps.api.Copy(ctx, { type: "text", text: meta.name });
+        },
+      },
+    ],
+    Preview: {
+      PreviewType: "markdown",
+      PreviewData: commandPreviewData(meta, script),
+    },
+  };
+}
+
+export function globalPrefixCompletions(
+  deps: BuiltinDeps,
+  cfg: PluginSettings,
+  registry: Registry,
+  word: string,
+): Any[] {
+  const needle = word.trim().toLowerCase();
+  if (needle.length < GLOBAL_PREFIX_MIN_LENGTH) return [];
+  const cap = Math.min(cfg.maxResults, GLOBAL_PREFIX_MAX_COMPLETIONS);
+  const items: Any[] = [];
+  for (const meta of registry.commands) {
+    if (!meta.global || meta.hidden || meta.match_exact || !meta.hasOnQuery) continue;
+    const words = [meta.name, ...meta.aliases];
+    // Proper prefix only: an exact name/alias match is dispatched to
+    // on_query by the caller, never completed.
+    if (!words.some((w) => {
+      const lw = w.toLowerCase();
+      return lw.length > needle.length && lw.startsWith(needle);
+    })) continue;
+    const script = registry.scripts.find((s) => s.id === meta.scriptId);
+    if (!script) continue;
+    items.push(completionResult(deps, meta, script));
+    if (items.length >= cap) break;
+  }
+  return items;
 }
 
 export function openFolderNative(dir: string) {
@@ -844,7 +934,8 @@ return {
   aliases = { "github" },      -- optional extra words
   description = "Search GitHub",
   icon = "🐙",                 -- emoji, or { type = "url", data = "…" }
-  global = true,               -- also callable without the \`lua\` prefix
+  global = true,               -- also callable without the \`lua\` prefix;
+                               -- completed automatically while typed (≥2 chars)
   match_exact = true,          -- only surface when the full name is typed
   persist = true,              -- optional: pooled engine; wox.persist survives calls
 

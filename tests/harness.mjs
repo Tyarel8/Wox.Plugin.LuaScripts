@@ -25,6 +25,18 @@ fs.writeFileSync(
 }`,
 );
 fs.writeFileSync(
+  path.join(scriptsDir, "exacttest.lua"),
+  `return {
+  name = "exacttest",
+  description = "match_exact probe",
+  global = true,
+  match_exact = true,
+  on_query = function(q)
+    return { { title = "ExactTitle", copy = "x" } }
+  end,
+}`,
+);
+fs.writeFileSync(
   path.join(scriptsDir, "persisttest.lua"),
   `return {
   name = "persisttest",
@@ -197,6 +209,37 @@ res = await queryFn(ctx, {
   Type: "input", TriggerKeyword: "", Command: "", Search: "hi Wox", RawQuery: "hi Wox",
 });
 assert.ok(res.Results.some((r) => r.Title === "Hello, Wox!"), "global hi result present");
+
+// global prefix completion: still-typing `exe` offers exectest; Enter completes into the scoped invocation
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "", Command: "", Search: "exe", RawQuery: "exe",
+});
+const completion = res.Results.find((r) => r.Title === "exectest");
+assert.ok(completion, "global prefix completion present for exe");
+const compAction = completion.Actions.find((a) => a.IsDefault) ?? completion.Actions[0];
+await compAction.Action(ctx, {});
+assert.equal(calls.changeQuery.at(-1)?.QueryText, "lua exectest ", "completion rewrites to the scoped lua invocation");
+
+// too-short prefix and prefix-with-args: no completion, no dispatch
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "", Command: "", Search: "e", RawQuery: "e",
+});
+assert.ok(!res.Results.some((r) => r.Title === "exectest"), "1-char prefix gets no completion");
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "", Command: "", Search: "exe foo", RawQuery: "exe foo",
+});
+assert.ok(!res.Results.some((r) => r.Title === "exectest"), "prefix with args gets no completion");
+assert.ok(!res.Results.some((r) => String(r.Title).includes("ok42")), "prefix with args is not dispatched");
+
+// match_exact globals: never completed on a prefix, still dispatched on the full name
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "", Command: "", Search: "exac", RawQuery: "exac",
+});
+assert.ok(!res.Results.some((r) => r.Title === "exacttest"), "match_exact command is not completed");
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "", Command: "", Search: "exacttest", RawQuery: "exacttest",
+});
+assert.ok(res.Results.some((r) => r.Title === "ExactTitle"), "match_exact full name dispatches");
 
 // exec from Lua
 res = await queryFn(ctx, {

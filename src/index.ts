@@ -17,6 +17,7 @@ import {
   editScriptAction,
   emptyResult,
   errorResult,
+  globalPrefixCompletions,
   helpResults,
   newScriptResult,
   openFolderNative,
@@ -925,6 +926,14 @@ class LuaScriptsPlugin implements Plugin {
       const found = findGlobalCommand(this.registry, word);
       if (found && found.meta.hasOnQuery) {
         return this.runCommand(ctx, cfg, query, word, rest, textAll, "*", found.meta, found.script);
+      }
+      // First word still being typed (no space/args yet): offer matching
+      // global commands as completion options instead of nothing. This is
+      // host-side on purpose — scripts should not need per-prefix aliases
+      // just to become visible while their name is being typed.
+      if (!rest) {
+        const completions = globalPrefixCompletions(this.builtinDeps(ctx), cfg, this.registry, word);
+        if (completions.length) return { Results: completions };
       }
       return { Results: [] };
     }

@@ -15,6 +15,7 @@ Triggers: `lua` and `*` (global, for scripts marked `global = true`).
 | `lua` | Browse all commands (fuzzy-filter by typing more words) |
 | `lua <command> <args>` | Run a Lua command |
 | `<command> <args>` | Same, for global commands only (e.g. `gh rust`), anywhere in Wox |
+| `<prefix>` (still typing) | Completion option for the matching global command (≥2 chars; `match_exact` commands excluded); Enter completes it to the scoped `lua <command> ` |
 | `lua list` / `lua help` | List commands / scripting cheat sheet |
 | `lua new [name]` | Create a script in Wox (editor form) |
 | `lua edit <name>` | Edit a Wox-managed script in Wox |
