@@ -127,7 +127,9 @@ wox.http = {
 	fetch_batch = A(__host_http_fetch_batch),
 }
 -- fetch + JSON-decode in one call. Accepts a URL string or a fetch request
--- table (extra opts fields are merged in). On failure returns nil, err.
+-- table (extra opts fields are merged in). On failure returns nil, err, res
+-- where res is the raw fetch result table (status_code, headers, body, …),
+-- so callers can distinguish e.g. 429 from 401 without string-matching err.
 wox.http.fetch_json = function(url, opts)
 	local req = {}
 	if type(url) == "table" then
@@ -146,15 +148,15 @@ wox.http.fetch_json = function(url, opts)
 	if not res or not res.success then
 		local detail = (res and res.err_msg and res.err_msg ~= "" and res.err_msg)
 			or (res and res.err_code) or "fetch failed"
-		return nil, "network error: " .. tostring(detail)
+		return nil, "network error: " .. tostring(detail), res
 	end
 	local status = res.status_code or 0
 	if status < 200 or status >= 300 then
-		return nil, "HTTP " .. tostring(status)
+		return nil, "HTTP " .. tostring(status), res
 	end
 	local ok, data = pcall(wox.json.decode, res.body or "")
 	if not ok then
-		return nil, "invalid JSON: " .. tostring(data)
+		return nil, "invalid JSON: " .. tostring(data), res
 	end
 	return data
 end
@@ -327,6 +329,41 @@ wox.json = {
 wox.util = {
 	trim = function(s)
 		return (tostring(s or ""):match("^%s*(.-)%s*$") or "")
+	end,
+	-- UTF-8 aware truncation to max_chars total, ellipsis included.
+	truncate = function(s, max_chars)
+		s = tostring(s or "")
+		local len = utf8.len(s)
+		if not len or not max_chars or len <= max_chars then
+			return s
+		end
+		local pos = utf8.offset(s, max_chars)
+		if not pos then
+			return s
+		end
+		return s:sub(1, pos - 1) .. "…"
+	end,
+	-- Lowercase + fold common Latin-1 accents to ASCII, for search keys
+	-- ("salon" should find "salón"). Byte sequences for áéíóúüñ and ÁÉÍÓÚÜÑ.
+	fold = function(s)
+		return (tostring(s or ""):lower()
+			:gsub("\195\161", "a"):gsub("\195\169", "e"):gsub("\195\173", "i")
+			:gsub("\195\179", "o"):gsub("\195\186", "u"):gsub("\195\188", "u")
+			:gsub("\195\177", "n"):gsub("\195\129", "a"):gsub("\195\137", "e")
+			:gsub("\195\141", "i"):gsub("\195\147", "o"):gsub("\195\154", "u")
+			:gsub("\195\156", "u"):gsub("\195\145", "n"))
+	end,
+	cap_first = function(s)
+		s = tostring(s or "")
+		if s == "" then
+			return s
+		end
+		return s:sub(1, 1):upper() .. s:sub(2)
+	end,
+	-- Plain Lua tables and wasmoon host proxies (JS arrays report userdata).
+	is_table = function(v)
+		local t = type(v)
+		return t == "table" or t == "userdata"
 	end,
 	percent_encode = function(s, space_to_plus)
 		return (tostring(s):gsub("[^%w%-%_%.~]", function(c)

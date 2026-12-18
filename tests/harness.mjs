@@ -108,8 +108,10 @@ fs.writeFileSync(
     local d = wox.json.decode('{"a":[1,2,{"b":true}],"o":{"x":[3]}}')
     local json_ok = type(d.a) == "table" and d.a[2] == 2 and type(d.a[3]) == "table"
       and d.a[3].b == true and type(d.o.x) == "table" and d.o.x[1] == 3
-    local fv, ferr = wox.http.fetch_json("http://127.0.0.1:1/nope", { timeout_ms = 300 })
-    local fetch_ok = fv == nil and ferr ~= nil
+    local fv, ferr, fres = wox.http.fetch_json("http://127.0.0.1:1/nope", { timeout_ms = 300 })
+    local fetch_ok = fv == nil and ferr ~= nil and wox.util.is_table(fres) and fres.success == false
+    local batch = wox.http.fetch_batch({ requests = { { url = "http://127.0.0.1:1/nope", id = "req-a", timeout_ms = 300 } } })
+    local batch_ok = batch ~= nil and batch.results ~= nil and batch.results[1] ~= nil and batch.results[1].id == "req-a"
     wox.cache.write_json("helpertest/k.json", { n = 42, arr = { 1, 2 } })
     local back = wox.cache.read_json("helpertest/k.json")
     local cache_ok = back ~= nil and back.n == 42 and type(back.arr) == "table" and back.arr[2] == 2
@@ -120,11 +122,15 @@ fs.writeFileSync(
       and wox.util.contains("hello", "ell")
       and wox.util.starts_with("hello", "he") and wox.util.ends_with("hello", "lo")
       and wox.util.split("a,b,,c", ",")[4] == "c"
+      and wox.util.truncate("hello world", 5) == "hell…"
+      and wox.util.fold("Salón Ñandú") == "salon nandu"
+      and wox.util.cap_first("open") == "Open"
+      and wox.util.is_table({}) and not wox.util.is_table("x")
     local ref_ok = q:refinement("category") == ""
     local rest_ok = q:rest() == "" and q:arg(1) == nil
     local function b(x) return x and "1" or "0" end
     local title = "dir=" .. b(dir_ok) .. " file=" .. b(file_ok) .. " json=" .. b(json_ok)
-      .. " fetch=" .. b(fetch_ok) .. " cache=" .. b(cache_ok) .. " util=" .. b(util_ok)
+      .. " fetch=" .. b(fetch_ok) .. " batch=" .. b(batch_ok) .. " cache=" .. b(cache_ok) .. " util=" .. b(util_ok)
       .. " ref=" .. b(ref_ok) .. " rest=" .. b(rest_ok)
     return { { title = title, copy = "x", icon = { type = "relative", data = "helper-icon.png" } } }
   end,
@@ -421,7 +427,7 @@ res = await queryFn(ctx, {
 });
 assert.equal(
   res.Results[0]?.Title,
-  "dir=1 file=1 json=1 fetch=1 cache=1 util=1 ref=1 rest=1",
+  "dir=1 file=1 json=1 fetch=1 batch=1 cache=1 util=1 ref=1 rest=1",
   `ease helpers probe, got ${res.Results[0]?.Title} / ${res.Results[0]?.SubTitle}`,
 );
 const helperIcon = res.Results[0]?.Icon;

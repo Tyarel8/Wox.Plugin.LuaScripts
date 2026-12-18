@@ -617,6 +617,9 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
     }
     const binary = bool(o.response_binary);
     return {
+      // Echo the caller's request id/key so batch results can be matched
+      // back by key instead of by fragile array position alone.
+      id: str(o.id ?? o.key),
       success: true, status_code: res.status, headers: hdrs,
       body: binary ? "" : buf.toString("utf-8"),
       body_base64: binary ? buf.toString("base64") : "",
@@ -625,15 +628,16 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
     };
   };
   reg("__host_http_fetch", gated("http_fetch", async (optsRaw: unknown) => {
-    try { return await fetchOne(asObj(optsRaw)); }
-    catch (e) { return { success: false, status_code: 0, headers: {}, body: "", body_base64: "", final_url: "", blocked_host: "", cached_file_path: "", err_code: "network_error", err_msg: String(e) }; }
+    const o = asObj(optsRaw);
+    try { return await fetchOne(o); }
+    catch (e) { return { id: str(o.id ?? o.key), success: false, status_code: 0, headers: {}, body: "", body_base64: "", final_url: "", blocked_host: "", cached_file_path: "", err_code: "network_error", err_msg: String(e) }; }
   }));
   reg("__host_http_fetch_batch", gated("http_fetch_batch", async (optsRaw: unknown) => {
     const o = asObj(optsRaw);
     const reqs = (o.requests as Obj[] | undefined) ?? [];
     const results = await Promise.all(reqs.map(async (r) => {
       try { return await fetchOne(r); }
-      catch (e) { return { success: false, status_code: 0, headers: {}, body: "", body_base64: "", final_url: "", blocked_host: "", cached_file_path: "", err_code: "network_error", err_msg: String(e) }; }
+      catch (e) { return { id: str(r.id ?? r.key), success: false, status_code: 0, headers: {}, body: "", body_base64: "", final_url: "", blocked_host: "", cached_file_path: "", err_code: "network_error", err_msg: String(e) }; }
     }));
     return ok({ results });
   }));

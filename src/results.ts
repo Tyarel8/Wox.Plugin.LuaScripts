@@ -1041,8 +1041,9 @@ the same (\`wox.script_dir()\`).
   \`wox.theme_colors\`, \`wox.update_result\`, \`wox.update_preview(_data)\`,
   \`wox.window.create/show/hide/close/set_options/content_*/get_bounds/save_file\`
 - Clipboard/launch: \`wox.copy\`, \`wox.open_url\`, \`wox.exec(cmd)\`, \`wox.spawn(exe, args)\`
-- Network: \`wox.http.fetch{…}\`, \`wox.http.fetch_batch{…}\`,
-  \`wox.http.fetch_json(url)\` (decoded, or nil+err), \`wox.download.start{…}\`
+- Network: \`wox.http.fetch{…}\`, \`wox.http.fetch_batch{…}\` (per-request
+  \`id\`/\`key\` is echoed on each result), \`wox.http.fetch_json(url)\`
+  (decoded, or nil+err+raw-response), \`wox.download.start{…}\`
   (with \`on_progress\` hook), \`wox.archive.open/read_next/close\`
 - Files: \`wox.fs.list_dir/stat/read_file/open_folder/…\` (relative paths
   resolve against the script folder), \`wox.data.read/write/delete/list/copy_to\`,
@@ -1050,7 +1051,7 @@ the same (\`wox.script_dir()\`).
 - State: \`wox.setting.get/set/list/set_many\`, \`wox.db.exec/query/delete/rename\`
   (private SQLite), \`wox.match(query, candidates)\`, \`wox.json.encode/decode\`
   (decode returns plain Lua tables), \`wox.json.to_lua(v)\`,
-  \`wox.util.trim/percent_encode/replace_all/contains/starts_with/ends_with/split\`,
+  \`wox.util.trim/truncate/fold/cap_first/is_table/percent_encode/replace_all/contains/starts_with/ends_with/split\`,
   \`q:refinement(id)\`
 - Time/misc: \`wox.alarm.create/clear/get/list/clear_all\`,
   \`wox.audio.play/effect/control/state\`, \`wox.keep_alive_acquire/release\`,
