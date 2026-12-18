@@ -135,6 +135,21 @@ fs.writeFileSync(
 }`,
 );
 
+fs.writeFileSync(
+  path.join(scriptsDir, "scoretest.lua"),
+  `return {
+  name = "scoretest",
+  description = "score ordering probe",
+  on_query = function(q)
+    return {
+      { title = "Low", score = 10, copy = "x" },
+      { title = "High", score = 30, copy = "x" },
+      { title = "Plain", copy = "x" },
+    }
+  end,
+}`,
+);
+
 const calls = { toast: [], copy: [], log: [], changeQuery: [] };
 const fakeApi = {
   Log: async () => {},
@@ -349,5 +364,15 @@ assert.ok(doctorText.includes("1 libraries"), `doctor counts the library, got: $
 assert.ok(!doctorText.includes("Script errors"), `doctor must not error on the library, got: ${doctorText}`);
 const libRow = res.Results.find((r) => r.Title === "testlib.lua");
 assert.ok(libRow?.SubTitle?.includes("library"), `doctor labels testlib.lua as library, got: ${libRow?.SubTitle}`);
+
+// additive score boost: authored differences survive (30 vs 10 stay 20 apart
+// above the 1,000,000 explicit-command boost; un-scored results land on it)
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "lua", Command: "", Search: "scoretest", RawQuery: "lua scoretest",
+});
+const scoreOf = (title) => res.Results.find((r) => r.Title === title)?.Score;
+assert.equal(scoreOf("High"), 1000030, "authored score 30 boosted additively");
+assert.equal(scoreOf("Low"), 1000010, "authored score 10 boosted additively");
+assert.equal(scoreOf("Plain"), 1000000, "un-scored result lands on the boost floor");
 
 console.log("harness: all assertions passed");

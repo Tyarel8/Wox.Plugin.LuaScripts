@@ -528,7 +528,11 @@ export function buildResponse(
       if (item && typeof item === "object") {
         const r = resultFromSpec(deps, inv, item as Record<string, unknown>, idx);
         if (r) {
-          if (inv.boostScore > 0 && (r.Score ?? 0) < inv.boostScore) r.Score = inv.boostScore;
+          // Additive boost: explicitly invoked commands float above other
+          // plugins' results, while authored score *differences* (the
+          // script's ordering) are preserved instead of flattened to one
+          // shared floor.
+          if (inv.boostScore > 0) r.Score = inv.boostScore + (r.Score ?? 0);
           results.push(r);
         }
       }
@@ -977,6 +981,9 @@ Result fields: \`title\` (required), \`subtitle\`, \`icon\`, \`id\`, \`score\`,
 \`group\`, \`tails = { "text", { image = …, tooltip = … } }\`,
 \`preview = { type = "text|markdown|image|url|file|woxview", data = … }\`,
 \`identity_key\`, \`dynamic\`, \`exclude_from_homepage\`.
+Scores are relative within a command's results: for an explicitly invoked
+command the plugin adds a 1,000,000 boost on top of the authored score, so
+authored differences (e.g. 30 vs 10) keep their order.
 \`on_query\` may also return
 \`{ results = {…}, refinements = {…}, layout = {…}, plugin_preview = {…} }\`.
 
