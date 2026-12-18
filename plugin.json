@@ -224,7 +224,7 @@
       "setting_max_results_label": "Max Results",
       "setting_max_results_tooltip": "Upper bound on results shown by the `lua` listing (1-500)",
       "setting_max_exec_ms_label": "Max Script Time (ms)",
-      "setting_max_exec_ms_tooltip": "Wall-clock budget for one Lua invocation (query, action, tool). Scripts that exceed it are stopped with an error.",
+      "setting_max_exec_ms_tooltip": "Default wall-clock budget for one Lua invocation (query, action, tool). Scripts exceeding it are stopped with an error. A command can override it in its spec with timeout_ms or per-hook budgets = { query = …, action = … }.",
       "setting_enable_tick_label": "Run on_tick hooks",
       "setting_enable_tick_tooltip": "Call each script's on_tick() every minute (scheduled lifecycle).",
       "setting_allow_snippet_tool_label": "Allow run_lua_snippet tool",

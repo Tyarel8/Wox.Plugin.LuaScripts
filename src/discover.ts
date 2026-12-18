@@ -16,6 +16,10 @@ export interface DiscoveredScript {
   library?: boolean;
 }
 
+/** Hook names a spec can give its own wall-clock budget (see budgets). */
+export type BudgetHook =
+  | "query" | "action" | "tick" | "alarm" | "restore" | "tool" | "result_action";
+
 export interface CommandMeta {
   name: string;
   aliases: string[];
@@ -25,6 +29,10 @@ export interface CommandMeta {
   hidden: boolean;
   match_exact: boolean;
   persist: boolean;
+  /** Spec-level budget for every hook (timeout_ms/budget_ms), 0 = unset. */
+  budgetMs: number;
+  /** Per-hook budget overrides (spec.budgets), missing key = unset. */
+  budgets: Partial<Record<BudgetHook, number>>;
   scriptId: string;
   scriptLabel: string;
   hasOnQuery: boolean;
@@ -107,6 +115,27 @@ function strList(v: unknown): string[] {
   return [];
 }
 
+function clampBudgetMs(v: unknown): number {
+  return typeof v === "number" && v > 0 ? Math.max(50, Math.min(Math.floor(v), 300_000)) : 0;
+}
+
+const BUDGET_HOOKS: BudgetHook[] = ["query", "action", "tick", "alarm", "restore", "tool", "result_action"];
+
+function parseBudgets(spec: Record<string, unknown>): Partial<Record<BudgetHook, number>> {
+  const out: Partial<Record<BudgetHook, number>> = {};
+  const raw = spec.budgets;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      const key = k.toLowerCase().replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+      if ((BUDGET_HOOKS as string[]).includes(key)) {
+        const ms = clampBudgetMs(v);
+        if (ms > 0) out[key as BudgetHook] = ms;
+      }
+    }
+  }
+  return out;
+}
+
 function parseMeta(spec: Record<string, unknown>, script: DiscoveredScript): CommandMeta | null {
   let name = typeof spec.name === "string" && spec.name ? spec.name : script.stem;
   if (/\s/.test(name)) return null;
@@ -126,6 +155,8 @@ function parseMeta(spec: Record<string, unknown>, script: DiscoveredScript): Com
     hidden: spec.hidden === true,
     match_exact: spec.match_exact === true || spec.exact === true,
     persist: spec.persist === true,
+    budgetMs: clampBudgetMs(spec.timeout_ms ?? spec.budget_ms ?? spec.max_exec_ms),
+    budgets: parseBudgets(spec),
     scriptId: script.id,
     scriptLabel: script.stem,
     hasOnQuery: isFn(spec.on_query),

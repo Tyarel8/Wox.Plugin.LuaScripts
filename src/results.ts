@@ -981,6 +981,8 @@ return {
                                -- completed automatically while typed (≥2 chars)
   match_exact = true,          -- only surface when the full name is typed
   persist = true,              -- optional: pooled engine; wox.persist survives calls
+  timeout_ms = 10000,          -- optional: budget (ms) for every hook of this command
+  budgets = { query = 2000, action = 30000 }, -- optional per-hook budgets (query/action/tick/alarm/restore/tool/result_action)
 
   on_query = function(q)
     -- q.args (array), q:rest() (joined), q.search, q.raw_query,

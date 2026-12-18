@@ -53,6 +53,8 @@ return {
   global = true,                -- also trigger without the `lua` prefix
   match_exact = true,           -- only surface when the full name is typed (no fuzzy listing)
   persist = true,               -- optional: pooled engine + wox.persist warm state (see below)
+  timeout_ms = 10000,           -- optional: wall-clock budget for every hook of this command
+  budgets = { query = 2000, action = 30000 }, -- optional per-hook overrides (query/action/tick/alarm/restore/tool/result_action); falls back to timeout_ms, then the Max Script Time setting
 
   on_query = function(q)
     -- q.args: word array · q:rest(): args joined by space

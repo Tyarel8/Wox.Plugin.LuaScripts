@@ -8,6 +8,8 @@ import {
   findCommand,
   findGlobalCommand,
   scriptDirOf,
+  type BudgetHook,
+  type CommandMeta,
   type Registry,
 } from "./discover";
 import {
@@ -147,8 +149,32 @@ class LuaScriptsPlugin implements Plugin {
     };
   }
 
-  private budgetFor(cfg: PluginSettings, minMs = 0): number {
+  /**
+   * Wall-clock budget for one invocation. Resolution order: the command's
+   * per-hook budget (spec.budgets[hook]), then its spec-wide budget
+   * (spec.timeout_ms/budget_ms), then the plugin-wide Max Script Time
+   * setting floored at `minMs` (the historical per-hook minimums).
+   */
+  private budgetFor(
+    cfg: PluginSettings,
+    minMs = 0,
+    meta?: CommandMeta | null,
+    hook?: BudgetHook,
+  ): number {
+    const specific = hook ? meta?.budgets?.[hook] ?? 0 : 0;
+    if (specific > 0) return specific;
+    if (meta && meta.budgetMs > 0) return meta.budgetMs;
     return Math.max(cfg.maxExecMs, minMs);
+  }
+
+  /** Command meta by name (names are deduped registry-wide), preferring a script match. */
+  private metaFor(command?: string | null, scriptId?: string | null): CommandMeta | null {
+    if (!command) return null;
+    return (
+      this.registry.commands.find((c) => c.name === command && (!scriptId || c.scriptId === scriptId)) ??
+      this.registry.commands.find((c) => c.name === command) ??
+      null
+    );
   }
 
   /** Pool key for a persist=true script (engine reuse; see vm.ts). */
@@ -226,7 +252,10 @@ class LuaScriptsPlugin implements Plugin {
     const poolKey = this.resolvePoolKey(label, command);
     for (const target of targets) {
       try {
-        return await this.callLua(ctx, "action", source, label, command, target, args, this.budgetFor(cfg, 2000), null, poolKey ?? null);
+        const budgetHook = (["query", "action", "tick", "alarm", "restore", "tool", "result_action"].includes(hook)
+          ? hook
+          : undefined) as BudgetHook | undefined;
+        return await this.callLua(ctx, "action", source, label, command, target, args, this.budgetFor(cfg, 2000, this.metaFor(command), budgetHook), null, poolKey ?? null);
       } catch (e) {
         lastErr = String(e);
       }
@@ -343,7 +372,7 @@ class LuaScriptsPlugin implements Plugin {
         ctx, "action", source, label, command,
         { kind: "actionFn", command, field: actionName },
         [ctxTable],
-        this.budgetFor(cfg, 2000),
+        this.budgetFor(cfg, 2000, this.metaFor(command, String(payload.script_id ?? "") || null), "action"),
         envJson,
         poolKey ?? null,
       );
@@ -423,7 +452,7 @@ class LuaScriptsPlugin implements Plugin {
     argsStr: string,
     fullInput: string,
     trigger: string,
-    meta: { name: string; persist?: boolean },
+    meta: CommandMeta,
     script: { source: string; stem: string; id: string; fingerprint: string; path: string },
   ): Promise<Any> {
     const { queryJson, envJson } = this.queryTables(query, commandWord, argsStr, fullInput, trigger);
@@ -444,7 +473,7 @@ class LuaScriptsPlugin implements Plugin {
         ctx, "query", script.source, script.stem, meta.name,
         { kind: "commandField", command: meta.name, field: "on_query", attachQueryMt: true },
         [queryJson],
-        this.budgetFor(cfg),
+        this.budgetFor(cfg, 0, meta, "query"),
         envJson,
         poolKey ?? null,
       );
@@ -713,11 +742,12 @@ class LuaScriptsPlugin implements Plugin {
         if (!found.meta.hasOnTool) {
           throw new Error(`NO_TOOL_HOOK: command '${command}' does not define on_tool(input)`);
         }
+        const cfg = await this.getCfg(ctx);
         return this.callLua(
           ctx, "tool", found.script.source, found.meta.scriptLabel, found.meta.name,
           { kind: "commandField", command: found.meta.name, field: "on_tool" },
           [input],
-          30_000,
+          this.budgetFor(cfg, 30_000, found.meta, "tool"),
           null,
           found.meta.persist ? this.scriptPoolKey(found.script) : null,
         );
@@ -794,7 +824,7 @@ class LuaScriptsPlugin implements Plugin {
         const hooks = this.registry.globalHooks.get(script.stem) ?? [];
         if (hooks.includes("on_tick")) {
           await this.callLua(ctx, "scheduled", script.source, script.stem, "",
-            { kind: "global", field: "on_tick" }, [], this.budgetFor(cfg, 10_000),
+            { kind: "global", field: "on_tick" }, [], this.budgetFor(cfg, 10_000, null, "tick"),
             null, this.resolvePoolKey(script.stem, "") ?? null)
             .catch(() => undefined);
           continue;
@@ -803,7 +833,7 @@ class LuaScriptsPlugin implements Plugin {
           (c) => c.scriptId === script.id && c.hasOnTick,
         )) {
           await this.callLua(ctx, "scheduled", script.source, script.stem, meta.name,
-            { kind: "commandField", command: meta.name, field: "on_tick" }, [], this.budgetFor(cfg, 10_000),
+            { kind: "commandField", command: meta.name, field: "on_tick" }, [], this.budgetFor(cfg, 10_000, meta, "tick"),
             null, meta.persist ? this.scriptPoolKey(script) : null)
             .catch(() => undefined);
         }
@@ -844,7 +874,7 @@ class LuaScriptsPlugin implements Plugin {
     const poolKey = this.resolvePoolKey(script.stem, command);
     for (const target of targets) {
       try {
-        await this.callLua(ctx, "alarm", script.source, script.stem, command, target, [alarmJson], this.budgetFor(cfg), null, poolKey ?? null);
+        await this.callLua(ctx, "alarm", script.source, script.stem, command, target, [alarmJson], this.budgetFor(cfg, 0, this.metaFor(command, script.id), "alarm"), null, poolKey ?? null);
         break;
       } catch { /* try next */ }
     }
@@ -897,7 +927,7 @@ class LuaScriptsPlugin implements Plugin {
           const out = await this.callLua(
             ctx, "resultAction", cand.source, cand.label, cand.command, target,
             [payload, formJson],
-            this.budgetFor(cfg, 30_000),
+            this.budgetFor(cfg, 30_000, this.metaFor(cand.command), "result_action"),
             null,
             this.resolvePoolKey(cand.label, cand.command) ?? null,
           );
@@ -1006,7 +1036,7 @@ class LuaScriptsPlugin implements Plugin {
           ctx, "restore", script.source, script.stem, command,
           { kind: "commandField", command, field: "on_restore" },
           [reqJson],
-          this.budgetFor(cfg),
+          this.budgetFor(cfg, 0, meta ?? null, "restore"),
           envJson,
           poolKey ?? null,
         );
@@ -1020,7 +1050,7 @@ class LuaScriptsPlugin implements Plugin {
           ctx, "restore", script.source, script.stem, command,
           { kind: "commandField", command, field: "on_query" },
           [queryJson],
-          this.budgetFor(cfg),
+          this.budgetFor(cfg, 0, meta ?? null, "restore"),
           envJson,
           poolKey ?? null,
         );

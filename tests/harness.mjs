@@ -1,5 +1,6 @@
 import assert from "node:assert";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
@@ -10,6 +11,20 @@ process.env.USERPROFILE = tmpRoot;
 process.env.HOME = tmpRoot;
 const scriptsDir = path.join(tmpRoot, "scripts-src");
 fs.mkdirSync(scriptsDir, { recursive: true });
+// Local HTTP fixture: /slow answers after 2s, everything else immediately.
+const slowServer = http.createServer((req, res) => {
+  const delay = req.url === "/slow" ? 2000 : 0;
+  setTimeout(() => {
+    if (res.destroyed) return;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ ok: true }));
+  }, delay);
+});
+await new Promise((resolve, reject) => {
+  slowServer.once("error", reject);
+  slowServer.listen(0, "127.0.0.1", resolve);
+});
+const testPort = slowServer.address().port;
 fs.writeFileSync(
   path.join(scriptsDir, "exectest.lua"),
   `return {
@@ -204,6 +219,30 @@ fs.writeFileSync(
       return {}
     end,
   },
+}`,
+);
+
+fs.writeFileSync(
+  path.join(scriptsDir, "budgettest.lua"),
+  `return {
+  name = "budgettest",
+  description = "per-hook budget probe",
+  budgets = { query = 300 },
+  on_query = function(q)
+    local r = wox.http.fetch({ url = "http://127.0.0.1:${testPort}/slow", method = "GET", timeout_ms = 8000 })
+    return { { title = "fetch=" .. tostring(r and r.success), copy = "x" } }
+  end,
+}`,
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "fasttest.lua"),
+  `return {
+  name = "fasttest",
+  description = "un-budgeted fetch probe",
+  on_query = function(q)
+    local r = wox.http.fetch({ url = "http://127.0.0.1:${testPort}/fast", method = "GET", timeout_ms = 8000 })
+    return { { title = "fetch=" .. tostring(r and r.success), copy = "x" } }
+  end,
 }`,
 );
 
@@ -482,5 +521,26 @@ assert.equal(
   "alarm=open:7:table:alarmtest1",
   `on_alarm receives the raw payload as a plain table, got ${calls.toast.at(-1)?.Message}`,
 );
+
+// per-hook budget: budgets.query=300 cuts off the 2s fetch long before the
+// fetch's own 8000ms timeout or the 2000ms plugin default would.
+{
+  const t0 = Date.now();
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "budgettest", RawQuery: "lua budgettest",
+  });
+  const elapsed = Date.now() - t0;
+  const text = `${res.Results[0]?.Title ?? ""} ${res.Results[0]?.SubTitle ?? ""}`;
+  assert.ok(text.includes("timed out after 300ms"), `budget error surfaces, got: ${text}`);
+  assert.ok(elapsed < 1800, `budget cut the query short (${elapsed}ms < 2000ms server delay)`);
+}
+// without a spec budget the same fast fetch succeeds under the default budget
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "lua", Command: "", Search: "fasttest", RawQuery: "lua fasttest",
+});
+assert.equal(res.Results[0]?.Title, "fetch=true", `un-budgeted fast fetch succeeds, got ${res.Results[0]?.Title}`);
+
+slowServer.close();
+slowServer.closeAllConnections?.();
 
 console.log("harness: all assertions passed");
