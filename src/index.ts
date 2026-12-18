@@ -31,7 +31,7 @@ import {
 import { getSettings, type PluginSettings } from "./settings";
 import { registerTools, payloadToJson } from "./tools";
 import { callInScript, callSnippet, type HostContext, type Mode, type Target } from "./vm";
-import { initAlarms, registerHost, runtime } from "./wox";
+import { initAlarms, registerHost, runtime, unwrapAlarmPayload } from "./wox";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -828,7 +828,9 @@ class LuaScriptsPlugin implements Plugin {
       name: alarm.name,
       scheduled_at: alarm.scheduled_at,
       period_ms: alarm.period_ms,
-      data: parsed.payload ?? null,
+      // Same normalization as the same-process path in wox.ts: a.data is
+      // the payload passed to wox.alarm.create, never the routing envelope.
+      data: unwrapAlarmPayload(alarm.data),
       missed: alarm.missed,
       script: label,
       command,

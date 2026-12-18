@@ -170,6 +170,29 @@ function armAlarm(name: string, fire: AlarmFire) {
   entry.timer.unref?.();
 }
 
+/**
+ * Stored alarm data is a JSON envelope {script, command, payload} (the
+ * envelope lets a restarted host route the alarm). Scripts always receive
+ * just the payload they passed to wox.alarm.create as `a.data`, on every
+ * path (same-process fire, restart dispatch, get/list). Legacy/raw values
+ * that aren't envelopes pass through parsed (or null when unparseable).
+ */
+export function unwrapAlarmPayload(data: string): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    return null;
+  }
+  if (
+    parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    && "payload" in parsed && ("script" in parsed || "command" in parsed)
+  ) {
+    return (parsed as Obj).payload ?? null;
+  }
+  return parsed;
+}
+
 // ---------------------------------------------------------------------------
 // downloads
 
@@ -903,10 +926,10 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
     armAlarm(name, (a) => {
       void runtime.runHook(inv.source, inv.label, inv.command, "on_alarm", [{
         name: a.name, scheduled_at: a.scheduled_at, period_ms: a.period_ms,
-        data: safeJsonParse(a.data), missed: a.missed,
+        data: unwrapAlarmPayload(a.data), missed: a.missed,
       }], ctx);
     });
-    return ok({ alarm: { name, scheduled_at: fireAt, period_ms: periodMs, data: payload } });
+    return ok({ alarm: { name, scheduled_at: fireAt, period_ms: periodMs, data: o.data ?? null } });
   }));
   reg("__host_alarm_clear", gated("alarm_clear", async (name: unknown) => {
     const entry = alarms.get(String(name ?? ""));
@@ -926,12 +949,12 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
     const a = alarms.get(String(name ?? ""));
     return ok({
       found: !!a,
-      alarm: a ? { name: a.name, scheduled_at: a.fireAt, period_ms: a.periodMs, data: a.data, missed: false } : null,
+      alarm: a ? { name: a.name, scheduled_at: a.fireAt, period_ms: a.periodMs, data: unwrapAlarmPayload(a.data), missed: false } : null,
     });
   });
   reg("__host_alarm_list", async () => ok({
     alarms: [...alarms.values()].map((a) => ({
-      name: a.name, scheduled_at: a.fireAt, period_ms: a.periodMs, data: a.data, missed: false,
+      name: a.name, scheduled_at: a.fireAt, period_ms: a.periodMs, data: unwrapAlarmPayload(a.data), missed: false,
     })),
   }));
 
@@ -1189,6 +1212,3 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
   void os;
 }
 
-function safeJsonParse(s: string): unknown {
-  try { return JSON.parse(s); } catch { return s; }
-}

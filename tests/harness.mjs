@@ -185,6 +185,28 @@ fs.writeFileSync(
 }`,
 );
 
+fs.writeFileSync(
+  path.join(scriptsDir, "alarmtest.lua"),
+  `return {
+  name = "alarmtest",
+  description = "alarm payload probe",
+  on_query = function(q)
+    return { { title = "AlarmProbe", actions = { { name = "Schedule", action = "schedule", default = true } } } }
+  end,
+  on_alarm = function(a)
+    local d = a.data or {}
+    wox.toast("alarm=" .. tostring(d.cmd) .. ":" .. tostring(d.n) .. ":" .. type(a.data) .. ":" .. tostring(a.name))
+  end,
+  actions = {
+    schedule = function(ctx)
+      local r = wox.alarm.create({ name = "alarmtest1", delay_ms = 150, data = { cmd = "open", n = 7 } })
+      wox.toast("created=" .. tostring(r.success))
+      return {}
+    end,
+  },
+}`,
+);
+
 const calls = { toast: [], copy: [], log: [], changeQuery: [] };
 const fakeApi = {
   Log: async () => {},
@@ -446,5 +468,19 @@ const restored = await plugin.restoreQueryResult(ctx, {
   IdentityKey: probeResult.IdentityKey,
 });
 assert.equal(restored?.Title, "Restored:3:number:x", `on_restore sees typed data, got ${restored?.Title}`);
+
+// alarm: a.data is exactly the payload passed to create (no routing envelope)
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "lua", Command: "", Search: "alarmtest", RawQuery: "lua alarmtest",
+});
+const scheduleAction = res.Results[0]?.Actions?.find((a) => a.IsDefault) ?? res.Results[0]?.Actions?.[0];
+await scheduleAction.Action(ctx, {});
+assert.equal(calls.toast.at(-1)?.Message, "created=true", "alarm created from action");
+await new Promise((r) => setTimeout(r, 900));
+assert.equal(
+  calls.toast.at(-1)?.Message,
+  "alarm=open:7:table:alarmtest1",
+  `on_alarm receives the raw payload as a plain table, got ${calls.toast.at(-1)?.Message}`,
+);
 
 console.log("harness: all assertions passed");
