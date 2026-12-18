@@ -608,5 +608,14 @@ __invoke = async_helper(function(target, args)
 	if target.attach_query_mt and args and args[1] then
 		return call_with_query(f, args)
 	end
-	return f(table.unpack(args or {}))
+	-- Non-query entry points (actions, restore, alarms, hooks, tools):
+	-- convert host proxies/userdata into plain Lua tables first, so
+	-- structured payloads (ctx.data, alarm data, restore req.data) behave
+	-- like decoded JSON everywhere. Assigning into the JS args array does
+	-- not stick, so rebuild a Lua array (same pattern as call_with_query).
+	local call_args = {}
+	for i, v in ipairs(args or {}) do
+		call_args[i] = to_lua(v)
+	end
+	return f(table.unpack(call_args))
 end)

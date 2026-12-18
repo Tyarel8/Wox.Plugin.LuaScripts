@@ -159,17 +159,26 @@ fs.writeFileSync(
     return {
       {
         title = "Probe",
-        data = { device = "psalon1", mode = "result" },
+        data = { device = "psalon1", mode = "result", level = 2, label = "x", cfg = { retries = 3, flags = { true, false } } },
         actions = {
           { name = "Open", action = "probe", data = { cmd = "open" } },
-          { name = "Close", action = "probe", data = { cmd = "close", mode = "action" } },
+          { name = "Close", action = "probe", data = { cmd = "close", mode = "action", level = 5 } },
         },
       },
     }
   end,
+  on_restore = function(req)
+    local d = req.data or {}
+    return { title = "Restored:" .. tostring(d.cfg and d.cfg.retries) .. ":" .. type(d.level) .. ":" .. tostring(d.label) }
+  end,
   actions = {
     probe = function(ctx)
-      wox.toast("data=" .. tostring(ctx.data.cmd) .. ":" .. tostring(ctx.data.device) .. ":" .. tostring(ctx.data.mode))
+      local d = ctx.data or {}
+      wox.toast("data=" .. tostring(d.cmd) .. ":" .. tostring(d.device) .. ":" .. tostring(d.mode)
+        .. " lvl=" .. tostring(d.level) .. "(" .. type(d.level) .. ")"
+        .. " retries=" .. tostring(d.cfg and d.cfg.retries)
+        .. " flag2=" .. tostring(d.cfg and d.cfg.flags and d.cfg.flags[2])
+        .. " label=" .. tostring(d.label))
       return {}
     end,
   },
@@ -412,9 +421,30 @@ const closeAction = probeResult.Actions.find((a) => a.Name === "Close");
 assert.equal(openAction?.ContextData?.cmd, "open", "per-action data lands in action ContextData");
 assert.equal(openAction?.ContextData?.device, "psalon1", "result data inherited by action");
 assert.equal(closeAction?.ContextData?.mode, "action", "action data wins over result data");
+assert.ok(
+  String(openAction?.ContextData?.level).startsWith("__wox_typed__:"),
+  "non-string data values are type-tagged on the Wox wire",
+);
 await openAction.Action(ctx, {});
-assert.equal(calls.toast.at(-1)?.Message, "data=open:psalon1:result", "ctx.data merges result+action data");
+assert.equal(
+  calls.toast.at(-1)?.Message,
+  "data=open:psalon1:result lvl=2(number) retries=3 flag2=false label=x",
+  "ctx.data merges result+action data with types preserved",
+);
 await closeAction.Action(ctx, {});
-assert.equal(calls.toast.at(-1)?.Message, "data=close:psalon1:action", "ctx.data reflects per-action override");
+assert.equal(
+  calls.toast.at(-1)?.Message,
+  "data=close:psalon1:action lvl=5(number) retries=3 flag2=false label=x",
+  "ctx.data reflects per-action override with types preserved",
+);
+
+// restore: authored types survive the string-map round-trip through Wox storage
+const restored = await plugin.restoreQueryResult(ctx, {
+  Data: probeResult.Restore.Data,
+  Title: "Probe",
+  SubTitle: "",
+  IdentityKey: probeResult.IdentityKey,
+});
+assert.equal(restored?.Title, "Restored:3:number:x", `on_restore sees typed data, got ${restored?.Title}`);
 
 console.log("harness: all assertions passed");

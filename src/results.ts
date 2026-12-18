@@ -199,14 +199,45 @@ export function formFields(specs: unknown[]): Any[] {
   });
 }
 
+// Wox carries result/action/restore data as a string map, so non-string
+// values are type-tagged JSON ("__wox_typed__:<json>") on the wire and
+// decoded back to real numbers/booleans/tables before Lua sees them
+// (decodeDataMap). Plain strings pass through untouched, which keeps
+// pre-existing string payloads working; a string that itself starts with
+// the prefix is encoded tagged so it round-trips as a string.
+export const DATA_TYPE_PREFIX = "__wox_typed__:";
+
+function encodeDataValue(val: unknown): string {
+  if (typeof val === "string") {
+    return val.startsWith(DATA_TYPE_PREFIX) ? DATA_TYPE_PREFIX + JSON.stringify(val) : val;
+  }
+  if (val === null || val === undefined) return "";
+  return DATA_TYPE_PREFIX + JSON.stringify(val);
+}
+
+export function decodeDataMap(v: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      if (typeof val === "string" && val.startsWith(DATA_TYPE_PREFIX)) {
+        try {
+          out[k] = JSON.parse(val.slice(DATA_TYPE_PREFIX.length));
+          continue;
+        } catch {
+          /* fall through: return the raw string */
+        }
+      }
+      out[k] = val;
+    }
+  }
+  return out;
+}
+
 function dataStringMap(v: unknown): Record<string, string> {
   const out: Record<string, string> = {};
   if (v && typeof v === "object" && !Array.isArray(v)) {
     for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-      out[k] =
-        typeof val === "string" ? val
-        : typeof val === "number" || typeof val === "boolean" ? String(val)
-        : val === null ? "" : JSON.stringify(val);
+      out[k] = encodeDataValue(val);
     }
   }
   return out;
@@ -966,7 +997,7 @@ return {
               { key = "text", label = "Text", max_lines = 3 } } },
         },
         preview = { type = "markdown", data = "# hi" },
-        data = { id = "42" },          -- passed to actions as ctx.data
+        data = { id = "42" },          -- actions as ctx.data; types preserved (number/bool/table), also in on_restore
       },
     }
   end,

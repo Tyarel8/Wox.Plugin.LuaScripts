@@ -13,6 +13,7 @@ import {
 import {
   buildResponse,
   commandListing,
+  decodeDataMap,
   doctorResults,
   editScriptAction,
   emptyResult,
@@ -320,7 +321,9 @@ class LuaScriptsPlugin implements Plugin {
       return;
     }
     const ctxTable = {
-      data: payload.data ?? {},
+      // Undo the string-map wire encoding so Lua sees authored types
+      // (numbers/booleans/tables stay themselves; plain strings unchanged).
+      data: decodeDataMap(payload.data ?? {}),
       form: payload.form ?? {},
       query: payload.query ?? {},
       result: payload.result ?? {},
@@ -991,7 +994,9 @@ class LuaScriptsPlugin implements Plugin {
         identity_key: identity,
         title: request?.Title ?? "",
         sub_title: request?.SubTitle ?? "",
-        data,
+        // Same wire decoding as action ctx.data: authored types survive
+        // the string-map round-trip through Wox's restore storage.
+        data: decodeDataMap(data),
         env: envJson,
       };
       try {
