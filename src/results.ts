@@ -249,13 +249,21 @@ function buildAction(
   const fnName =
     joptStr(spec, "action") ?? joptStr(spec, "run") ?? joptStr(spec, "fn") ?? joptStr(spec, "hook");
 
+  // Per-action data merges over the result's data (action keys win), so one
+  // named Lua action can serve many panel entries without generating a
+  // function per variant. The merged map reaches Lua as ctx.data.
+  const actionData: Record<string, string> = {
+    ...resultData,
+    ...dataStringMap(spec.data ?? spec.context_data),
+  };
+
   const payload: Record<string, unknown> = {
     source: inv.source,
     label: inv.label,
     script_id: inv.scriptId,
     ...(inv.poolKey ? { pool_key: inv.poolKey } : {}),
     command: inv.command,
-    data: resultData,
+    data: actionData,
     query: inv.queryJson,
     result: { title: resultTitle, subtitle: resultSubtitle, id: resultId },
     env: inv.envJson,
@@ -306,7 +314,7 @@ function buildAction(
     PreventHideAfterAction: jbool(spec, "prevent_hide", false),
     Hotkey: hotkey,
     SearchAliases: searchAliases,
-    ContextData: resultData,
+    ContextData: actionData,
     Action: async (ctx: unknown) => {
       await deps.invokePayload(ctx, payload);
     },

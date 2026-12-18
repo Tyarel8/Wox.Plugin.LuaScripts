@@ -150,6 +150,32 @@ fs.writeFileSync(
 }`,
 );
 
+fs.writeFileSync(
+  path.join(scriptsDir, "datatest.lua"),
+  `return {
+  name = "datatest",
+  description = "per-action data probe",
+  on_query = function(q)
+    return {
+      {
+        title = "Probe",
+        data = { device = "psalon1", mode = "result" },
+        actions = {
+          { name = "Open", action = "probe", data = { cmd = "open" } },
+          { name = "Close", action = "probe", data = { cmd = "close", mode = "action" } },
+        },
+      },
+    }
+  end,
+  actions = {
+    probe = function(ctx)
+      wox.toast("data=" .. tostring(ctx.data.cmd) .. ":" .. tostring(ctx.data.device) .. ":" .. tostring(ctx.data.mode))
+      return {}
+    end,
+  },
+}`,
+);
+
 const calls = { toast: [], copy: [], log: [], changeQuery: [] };
 const fakeApi = {
   Log: async () => {},
@@ -374,5 +400,21 @@ const scoreOf = (title) => res.Results.find((r) => r.Title === title)?.Score;
 assert.equal(scoreOf("High"), 1000030, "authored score 30 boosted additively");
 assert.equal(scoreOf("Low"), 1000010, "authored score 10 boosted additively");
 assert.equal(scoreOf("Plain"), 1000000, "un-scored result lands on the boost floor");
+
+// per-action data: merged over result data in both ContextData and ctx.data
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "lua", Command: "", Search: "datatest", RawQuery: "lua datatest",
+});
+const probeResult = res.Results.find((r) => r.Title === "Probe");
+assert.ok(probeResult, "datatest result present");
+const openAction = probeResult.Actions.find((a) => a.Name === "Open");
+const closeAction = probeResult.Actions.find((a) => a.Name === "Close");
+assert.equal(openAction?.ContextData?.cmd, "open", "per-action data lands in action ContextData");
+assert.equal(openAction?.ContextData?.device, "psalon1", "result data inherited by action");
+assert.equal(closeAction?.ContextData?.mode, "action", "action data wins over result data");
+await openAction.Action(ctx, {});
+assert.equal(calls.toast.at(-1)?.Message, "data=open:psalon1:result", "ctx.data merges result+action data");
+await closeAction.Action(ctx, {});
+assert.equal(calls.toast.at(-1)?.Message, "data=close:psalon1:action", "ctx.data reflects per-action override");
 
 console.log("harness: all assertions passed");
