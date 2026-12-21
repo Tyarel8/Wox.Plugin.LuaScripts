@@ -1,6 +1,6 @@
 {
   "name": "wox-plugin-luascripts",
-  "version": "1.0.0",
+  "version": "1.7.0",
   "private": true,
   "description": "Custom Wox commands written in Lua (Node.js runtime, wasmoon Lua 5.4 VM)",
   "license": "MIT",

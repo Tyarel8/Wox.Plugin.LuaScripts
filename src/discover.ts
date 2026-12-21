@@ -40,6 +40,14 @@ export interface CommandMeta {
   hasOnRestore: boolean;
   hasOnTick: boolean;
   actionNames: string[];
+  /** Spec `debounce_ms`: wait this long before running on_query; a newer
+   *  query for the same command cancels the waiting one. 0 = no debounce. */
+  debounceMs: number;
+  /** Spec-declared alarms (`alarms = {{name=…, period_ms=…, data=…}}`),
+   *  registered at load and kept in sync across rescans. */
+  declarativeAlarms: Array<{ name: string; periodMs: number; delayMs: number; data: unknown; hash: string }>;
+  /** Static spec lint warnings surfaced by `lua doctor`. */
+  warnings: string[];
 }
 
 export interface ScriptError {
@@ -136,6 +144,45 @@ function parseBudgets(spec: Record<string, unknown>): Partial<Record<BudgetHook,
   return out;
 }
 
+const KNOWN_SPEC_KEYS = new Set([
+  "name", "aliases", "description", "icon", "global", "hidden", "match_exact", "exact",
+  "persist", "timeout_ms", "budget_ms", "max_exec_ms", "budgets", "debounce_ms", "debounce",
+  "alarms", "library", "actions", "on_query", "on_tool", "on_restore", "on_tick", "on_alarm",
+  "on_result_action", "on_window_event", "on_preview_event", "on_toast_action",
+  "on_download_progress", "on_audio_event",
+]);
+
+function parseDebounceMs(spec: Record<string, unknown>): number {
+  const v = spec.debounce_ms ?? spec.debounce;
+  return typeof v === "number" && v > 0 ? Math.min(Math.floor(v), 10_000) : 0;
+}
+
+function parseDeclarativeAlarms(
+  spec: Record<string, unknown>,
+): Array<{ name: string; periodMs: number; delayMs: number; data: unknown; hash: string }> {
+  const raw = spec.alarms;
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ name: string; periodMs: number; delayMs: number; data: unknown; hash: string }> = [];
+  for (const e of raw) {
+    if (!e || typeof e !== "object" || Array.isArray(e)) continue;
+    const o = e as Record<string, unknown>;
+    const name = typeof o.name === "string" ? o.name : "";
+    if (!name) continue;
+    const num = (v: unknown) => (typeof v === "number" && v > 0 ? Math.floor(v) : 0);
+    const periodMs = num(o.period_ms ?? o.every_ms ?? o.period);
+    const delayMs = num(o.delay_ms ?? o.after_ms ?? o.delay);
+    const data = o.data ?? null;
+    out.push({
+      name,
+      periodMs,
+      delayMs,
+      data,
+      hash: `${name}|${periodMs}|${delayMs}|${JSON.stringify(data)}`,
+    });
+  }
+  return out;
+}
+
 function parseMeta(spec: Record<string, unknown>, script: DiscoveredScript): CommandMeta | null {
   let name = typeof spec.name === "string" && spec.name ? spec.name : script.stem;
   if (/\s/.test(name)) return null;
@@ -146,6 +193,18 @@ function parseMeta(spec: Record<string, unknown>, script: DiscoveredScript): Com
   const actionNames = Object.entries(actions)
     .filter(([, v]) => isFn(v))
     .map(([k]) => k);
+  const warnings: string[] = [];
+  for (const k of Object.keys(spec)) {
+    if (!KNOWN_SPEC_KEYS.has(k) && !k.startsWith("on_")) {
+      warnings.push(`unknown spec field '${k}' (ignored)`);
+    }
+  }
+  if (spec.global === true && !isFn(spec.on_query)) {
+    warnings.push("global = true but no on_query (command can never dispatch)");
+  }
+  if (spec.description == null || spec.description === "") {
+    warnings.push("no description (shows blank in the lua listing)");
+  }
   return {
     name,
     aliases: strList(spec.aliases),
@@ -164,6 +223,9 @@ function parseMeta(spec: Record<string, unknown>, script: DiscoveredScript): Com
     hasOnRestore: isFn(spec.on_restore),
     hasOnTick: isFn(spec.on_tick),
     actionNames,
+    debounceMs: parseDebounceMs(spec),
+    declarativeAlarms: parseDeclarativeAlarms(spec),
+    warnings,
   };
 }
 

@@ -13,10 +13,12 @@ import {
   type Registry,
 } from "./discover";
 import {
+  RESTORE_SPEC_KEY,
   buildResponse,
   commandListing,
   decodeDataMap,
   doctorResults,
+  drainLintWarnings,
   editScriptAction,
   emptyResult,
   errorResult,
@@ -24,6 +26,7 @@ import {
   helpResults,
   newScriptResult,
   openFolderNative,
+  scopeQueryText,
   setupResults,
   truncate,
   type BuiltinDeps,
@@ -33,7 +36,7 @@ import {
 import { getSettings, type PluginSettings } from "./settings";
 import { registerTools, payloadToJson } from "./tools";
 import { callInScript, callSnippet, type HostContext, type Mode, type Target } from "./vm";
-import { initAlarms, registerHost, runtime, unwrapAlarmPayload } from "./wox";
+import { initAlarms, registerHost, runtime, syncDeclarativeAlarms, unwrapAlarmPayload } from "./wox";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -85,6 +88,12 @@ class LuaScriptsPlugin implements Plugin {
   private dataDir = "";
   private cacheDir = "";
   private tickTimer: NodeJS.Timeout | null = null;
+  /** Live query cancellation tokens, keyed by script+command. Starting a
+   *  newer query cancels the previous token (wox.is_canceled()). */
+  private queryTokens = new Map<string, { canceled: boolean }>();
+  private querySeq = new Map<string, number>();
+  /** Lint warnings drained from result building, shown by `lua doctor`. */
+  private lintWarnings: string[] = [];
 
   // -- settings / registry ----------------------------------------------------
 
@@ -113,6 +122,20 @@ class LuaScriptsPlugin implements Plugin {
       cacheDir: this.cacheDir,
       prev: this.registry.scannedAtMs > 0 ? this.registry : null,
     });
+    // Keep spec-declared alarms registered (no-op until initAlarms ran).
+    syncDeclarativeAlarms(
+      this.registry.commands.flatMap((m) =>
+        m.declarativeAlarms.map((a) => ({
+          label: m.scriptLabel,
+          command: m.name,
+          name: a.name,
+          periodMs: a.periodMs,
+          delayMs: a.delayMs,
+          data: a.data,
+          hash: a.hash,
+        })),
+      ),
+    );
   }
 
   private async ensureRegistry(ctx: unknown): Promise<PluginSettings> {
@@ -128,6 +151,7 @@ class LuaScriptsPlugin implements Plugin {
     label: string,
     command: string,
     envJson: Record<string, unknown> | null,
+    cancelToken?: { canceled: boolean },
   ): HostContext {
     const script =
       this.registry.scripts.find((s) => s.stem === label) ??
@@ -146,7 +170,29 @@ class LuaScriptsPlugin implements Plugin {
       dataDir: this.dataDir,
       cacheDir: this.cacheDir,
       scriptDir: script ? scriptDirOf(script, this.dataDir) : "",
+      cancelToken,
     };
+  }
+
+  /** Start a query invocation: cancel the previous token for this
+   *  command+script and return the fresh one (wox.is_canceled()). */
+  private beginQueryToken(key: string): { canceled: boolean } {
+    const prev = this.queryTokens.get(key);
+    if (prev) prev.canceled = true;
+    const token = { canceled: false };
+    this.queryTokens.set(key, token);
+    this.querySeq.set(key, (this.querySeq.get(key) ?? 0) + 1);
+    return token;
+  }
+
+  private endQueryToken(key: string, token: { canceled: boolean }): void {
+    if (this.queryTokens.get(key) === token) this.queryTokens.delete(key);
+  }
+
+  private drainLint(): void {
+    for (const w of drainLintWarnings()) {
+      if (!this.lintWarnings.includes(w)) this.lintWarnings.push(w);
+    }
   }
 
   /**
@@ -213,8 +259,9 @@ class LuaScriptsPlugin implements Plugin {
     budgetMs: number,
     envJson: Record<string, unknown> | null = null,
     poolKey: string | null = null,
+    cancelToken?: { canceled: boolean },
   ): Promise<unknown> {
-    const host = this.makeHost(ctx, mode, source, label, command, envJson);
+    const host = this.makeHost(ctx, mode, source, label, command, envJson, cancelToken);
     runtime.api = this.api;
     return callInScript(
       {
@@ -244,6 +291,41 @@ class LuaScriptsPlugin implements Plugin {
   ): Promise<unknown> {
     if (!source || !hook) return null;
     const cfg = await this.getCfg(ctx);
+    // wox.defer(fn, …) alarms arrive here on the live path (restart-path
+    // alarms go through dispatchAlarm, which does the same routing): run
+    // actions[fn] with a ctx table instead of treating it as on_alarm.
+    if (hook === "on_alarm") {
+      const alarmArg = args[0] as Record<string, unknown> | undefined;
+      const alarmData = alarmArg?.data as Record<string, unknown> | undefined;
+      const deferredFn = alarmData && typeof alarmData === "object" ? alarmData.__wox_deferred : undefined;
+      if (typeof deferredFn === "string" && deferredFn && command) {
+        const poolKey = this.resolvePoolKey(label, command);
+        const ctxTable = {
+          data: (alarmData?.data ?? {}) as Record<string, unknown>,
+          alarm: alarmArg ?? {},
+          command,
+          action: deferredFn,
+          label,
+        };
+        try {
+          const out = await this.callLua(
+            ctx, "action", source, label, command,
+            { kind: "actionFn", command, field: deferredFn },
+            [ctxTable],
+            this.budgetFor(cfg, 2000, this.metaFor(command), "action"),
+            null,
+            poolKey ?? null,
+          );
+          await this.applyEffects(ctx, out, command);
+          return out ?? {};
+        } catch (e) {
+          try {
+            await this.api.Log(ctx, "Warning", `luascripts: deferred '${deferredFn}' in ${label} failed: ${String(e)}`);
+          } catch { /* ignore */ }
+          return null;
+        }
+      }
+    }
     const targets: Target[] = [];
     if (command) targets.push({ kind: "actionFn", command, field: hook });
     targets.push({ kind: "global", field: hook });
@@ -272,7 +354,7 @@ class LuaScriptsPlugin implements Plugin {
     } catch { /* ignore */ }
   }
 
-  private async applyEffects(ctx: unknown, value: unknown): Promise<void> {
+  private async applyEffects(ctx: unknown, value: unknown, currentCommand = ""): Promise<void> {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     const o = value as Record<string, unknown>;
     if (typeof o.toast === "string" && o.toast) await this.toast(ctx, o.toast);
@@ -288,6 +370,16 @@ class LuaScriptsPlugin implements Plugin {
     if (typeof o.change_query === "string") {
       try {
         await this.api.ChangeQuery(ctx, { QueryType: "input", QueryText: o.change_query });
+      } catch { /* ignore */ }
+    } else if (o.change_query && typeof o.change_query === "object" && !Array.isArray(o.change_query)) {
+      const cq = o.change_query as Record<string, unknown>;
+      try {
+        await this.api.ChangeQuery(ctx, {
+          QueryType: "input",
+          QueryText: scopeQueryText(cq, currentCommand),
+          QueryRefinements: cq.refinements ?? undefined,
+          ContextData: cq.context_data ?? undefined,
+        });
       } catch { /* ignore */ }
     }
   }
@@ -320,6 +412,7 @@ class LuaScriptsPlugin implements Plugin {
           QueryType: "input",
           QueryText: builtin.change_query,
           QueryRefinements: builtin.refinements ?? undefined,
+          ContextData: builtin.context_data ?? undefined,
         });
       } catch { /* ignore */ }
     }
@@ -376,11 +469,11 @@ class LuaScriptsPlugin implements Plugin {
         envJson,
         poolKey ?? null,
       );
-      await this.applyEffects(ctx, out);
+      await this.applyEffects(ctx, out, command);
     } catch (err) {
       const fallback = await this.runHook(ctx, source, label, command, actionName, [ctxTable]);
       if (fallback !== null && fallback !== undefined) {
-        await this.applyEffects(ctx, fallback);
+        await this.applyEffects(ctx, fallback, command);
       } else {
         try {
           await this.api.Log(ctx, "Error", `luascripts: action '${actionName}' in ${label} failed: ${String(err)}`);
@@ -421,6 +514,13 @@ class LuaScriptsPlugin implements Plugin {
     trigger: string,
 ): { queryJson: Record<string, unknown>; envJson: Record<string, unknown> } {
     const envJson = envToJson(query.Env);
+    // Normalize refinements to string arrays so q.refinements[id] is always
+    // an array (or absent) regardless of the host's wire shape.
+    const rawRefs = (query.Refinements ?? {}) as Record<string, unknown>;
+    const refinements: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(rawRefs)) {
+      refinements[k] = Array.isArray(v) ? v.map(String) : v == null ? [] : [String(v)];
+    }
     const queryJson: Record<string, unknown> = {
       id: query.Id ?? "",
       session_id: query.SessionId ?? "",
@@ -430,9 +530,10 @@ class LuaScriptsPlugin implements Plugin {
       trigger_keyword: trigger,
       command: commandWord,
       search: argsStr,
+      query_text: argsStr,
       input: fullInput,
       args: wordsOf(argsStr),
-      refinements: query.Refinements ?? {},
+      refinements,
       context_data: query.ContextData ?? {},
       selection: {
         type: query.Selection?.Type ?? "",
@@ -456,6 +557,17 @@ class LuaScriptsPlugin implements Plugin {
     script: { source: string; stem: string; id: string; fingerprint: string; path: string },
   ): Promise<Any> {
     const { queryJson, envJson } = this.queryTables(query, commandWord, argsStr, fullInput, trigger);
+    const tokenKey = `${script.id}|${meta.name}`;
+    const token = this.beginQueryToken(tokenKey);
+    if (meta.debounceMs > 0) {
+      const mySeq = this.querySeq.get(tokenKey) ?? 0;
+      await new Promise((r) => setTimeout(r, meta.debounceMs));
+      if (token.canceled || (this.querySeq.get(tokenKey) ?? 0) !== mySeq) {
+        // Superseded while debouncing: answer empty; the newer query wins.
+        this.endQueryToken(tokenKey, token);
+        return { Results: [] };
+      }
+    }
     const poolKey = meta.persist ? this.scriptPoolKey(script) : undefined;
     const inv: Invocation = {
       source: script.source,
@@ -476,10 +588,15 @@ class LuaScriptsPlugin implements Plugin {
         this.budgetFor(cfg, 0, meta, "query"),
         envJson,
         poolKey ?? null,
+        token,
       );
-      return buildResponse(this.resultDeps(), inv, out);
+      const response = buildResponse(this.resultDeps(), inv, out);
+      this.drainLint();
+      return response;
     } catch (e) {
       return { Results: [errorResult(`Lua error in ${script.stem}.lua`, String(e), this.api, ctx)] };
+    } finally {
+      this.endQueryToken(tokenKey, token);
     }
   }
 
@@ -499,8 +616,9 @@ class LuaScriptsPlugin implements Plugin {
       envJson,
       boostScore: 0,
     };
+    const token = this.beginQueryToken("snippet|run");
     try {
-      const host = this.makeHost(ctx, "query", code, "snippet", "run", envJson);
+      const host = this.makeHost(ctx, "query", code, "snippet", "run", envJson, token);
       runtime.api = this.api;
       const out = await callSnippet(
         {
@@ -512,13 +630,18 @@ class LuaScriptsPlugin implements Plugin {
           command: "run",
           envJson,
           budgetMs: this.budgetFor(cfg),
+          cancelToken: token,
         },
         (engine, h) => registerHost(engine, h),
         [queryJson],
       );
-      return buildResponse(this.resultDeps(), inv, out);
+      const response = buildResponse(this.resultDeps(), inv, out);
+      this.drainLint();
+      return response;
     } catch (e) {
       return { Results: [errorResult("Lua snippet error", String(e), this.api, ctx)] };
+    } finally {
+      this.endQueryToken("snippet|run", token);
     }
   }
 
@@ -537,7 +660,7 @@ class LuaScriptsPlugin implements Plugin {
         return { Results: helpResults(deps) };
       case "doctor":
         return {
-          Results: doctorResults(deps, cfg, this.registry, this.platform, this.pluginDir),
+          Results: doctorResults(deps, cfg, this.registry, this.platform, this.pluginDir, this.lintWarnings),
         };
       case "new": {
         const initial = rest.trim() ? splitFirst(rest)[0] : "mycommand";
@@ -705,6 +828,10 @@ class LuaScriptsPlugin implements Plugin {
     runtime.runHook = (source, label, command, hook, args, hctx) =>
       this.runHook(hctx, source, label, command, hook, args);
 
+    initAlarms((alarm) => {
+      void this.dispatchAlarm(ctx, alarm);
+    });
+
     await this.rescan(ctx, true);
     try {
       await this.api.Log(
@@ -805,10 +932,6 @@ class LuaScriptsPlugin implements Plugin {
       });
     } catch { /* ignore */ }
 
-    initAlarms((alarm) => {
-      void this.dispatchAlarm(ctx, alarm);
-    });
-
     this.tickTimer = setInterval(() => {
       void this.runTick(ctx);
     }, 60_000);
@@ -855,7 +978,7 @@ class LuaScriptsPlugin implements Plugin {
     if (!script) return;
     const cfg = await this.getCfg(ctx);
     const alarmJson = {
-      name: alarm.name,
+      name: String(parsed.alarm_name ?? alarm.name),
       scheduled_at: alarm.scheduled_at,
       period_ms: alarm.period_ms,
       // Same normalization as the same-process path in wox.ts: a.data is
@@ -865,6 +988,25 @@ class LuaScriptsPlugin implements Plugin {
       script: label,
       command,
     };
+    // wox.defer(fn, delay, data): route to actions[fn] with a ctx table
+    // instead of on_alarm, so scripts can finish work after returning
+    // results (then call wox.update_result / wox.refresh_query).
+    const payloadObj = alarmJson.data as Record<string, unknown> | null;
+    const deferredFn = payloadObj && typeof payloadObj === "object" && !Array.isArray(payloadObj)
+      ? payloadObj.__wox_deferred
+      : undefined;
+    if (typeof deferredFn === "string" && deferredFn) {
+      const ctxTable = {
+        data: (payloadObj?.data ?? {}) as Record<string, unknown>,
+        alarm: alarmJson,
+        command,
+        action: deferredFn,
+        label,
+      };
+      const out = await this.runHook(ctx, script.source, script.stem, command, deferredFn, [ctxTable]);
+      if (out !== null && out !== undefined) await this.applyEffects(ctx, out, command);
+      return;
+    }
     const targets: Target[] = command
       ? [
           { kind: "commandField", command, field: "on_alarm" },
@@ -1021,14 +1163,27 @@ class LuaScriptsPlugin implements Plugin {
       boostScore: 0,
       poolKey,
     };
+    // restore_cache snapshot: rebuild the exact result from the spec stored
+    // in Restore.Data — the script needs no on_restore for these results.
+    const snapshot = data[RESTORE_SPEC_KEY];
+    if (snapshot && !meta?.hasOnRestore) {
+      try {
+        const spec = JSON.parse(snapshot) as Record<string, unknown>;
+        const response = buildResponse(this.resultDeps(), inv, [spec]);
+        this.drainLint();
+        if (response.Results?.[0]) return response.Results[0];
+      } catch { /* fall through */ }
+    }
     if (meta?.hasOnRestore) {
       const reqJson = {
         identity_key: identity,
         title: request?.Title ?? "",
         sub_title: request?.SubTitle ?? "",
         // Same wire decoding as action ctx.data: authored types survive
-        // the string-map round-trip through Wox's restore storage.
-        data: decodeDataMap(data),
+        // the string-map round-trip through Wox's restore storage. Legacy
+        // pre-typed MRU entries (JSON-string table fields) are migrated
+        // here only, so on_restore handlers can drop their manual decoders.
+        data: decodeDataMap(data, true),
         env: envJson,
       };
       try {

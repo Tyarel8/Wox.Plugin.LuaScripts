@@ -13,7 +13,7 @@ const scriptsDir = path.join(tmpRoot, "scripts-src");
 fs.mkdirSync(scriptsDir, { recursive: true });
 // Local HTTP fixture: /slow answers after 2s, everything else immediately.
 const slowServer = http.createServer((req, res) => {
-  const delay = req.url === "/slow" ? 2000 : 0;
+  const delay = req.url === "/slow" ? 2000 : req.url.startsWith("/medium") ? 700 : 0;
   setTimeout(() => {
     if (res.destroyed) return;
     res.setHeader("content-type", "application/json");
@@ -128,10 +128,46 @@ fs.writeFileSync(
       and wox.util.is_table({}) and not wox.util.is_table("x")
     local ref_ok = q:refinement("category") == ""
     local rest_ok = q:rest() == "" and q:arg(1) == nil
+    local batch_by_id_ok = batch ~= nil and batch.by_id ~= nil and batch.by_id["req-a"] ~= nil and batch.ok_count == 0 and batch.total == 1
+    -- v1.7 helpers: fs sugar, unicode fold, fuzzy, ini, hotkeys, factories,
+    -- fetch_json success returns, fetch_cached, cache.get_or_fetch, query shape.
+    local fs_e1 = wox.fs.exists("helper-data.txt")
+    local fs_e2 = not wox.fs.exists("nope.txt")
+    local fs_rt = wox.fs.read_text("helper-data.txt") == "sibling-ok"
+    local fs_ea = wox.fs.exists_any({ "nope.txt", "helper-data.txt" }) == "helper-data.txt"
+    local fs_ok = fs_e1 and fs_e2 and fs_rt and fs_ea
+    local fs_detail = (fs_e1 and "1" or "0") .. (fs_e2 and "1" or "0") .. (fs_rt and "1" or "0") .. (fs_ea and "1" or "0")
+    local fold2_ok = wox.util.fold("Łódź Æther Œuvre Straße") == "lodz aether oeuvre strasse"
+    local fuzzy_ok = wox.util.fuzzy_score("salon persiana", { { text = "Persiana 1 del salón", weight = 10 }, { text = "cover.x", weight = 2 } }) == 1600
+      and wox.util.fuzzy_score("zzzqq", { "alpha beta" }) == 0
+      and wox.util.fuzzy_match("pers", { "Persiana" })
+    local ini = wox.util.parse_ini('[General]\\nname="A B"\\nn=1\\n[Other]\\nx=2\\n')
+    local ini_ok = ini.General ~= nil and ini.General.name == "A B" and ini.General.n == "1" and ini.Other.x == "2"
+      and wox.util.parse_ini('[General]\\nname="A B"\\n', "General").name == "A B"
+    local hk_ok = wox.util.normalize_hotkey("primary+shift+c") == "ctrl+shift+c"
+    local md = wox.preview.markdown("T", { { label = "K", value = "V" }, { label = "Skip", value = "" } }, { body = "tail" })
+    local factory_ok = md.type == "markdown" and md.data:find("%- %*%*K:%*%* V") ~= nil and md.data:find("tail") ~= nil
+      and wox.action.copy("x", { hotkey = "primary+c" }).hotkey == "ctrl+c"
+      and wox.result.error("E", "boom").subtitle == "boom"
+    local fj_data, fj_err, fj_res, fj_body = wox.http.fetch_json("http://127.0.0.1:${testPort}/fast")
+    local fj_ok = fj_data ~= nil and fj_data.ok == true and fj_res ~= nil and fj_res.status_code == 200 and type(fj_body) == "string" and fj_body:find("ok") ~= nil
+    local fc1 = wox.http.fetch_cached({ url = "http://127.0.0.1:${testPort}/fast", ttl_ms = 60000, json = true })
+    local fc2 = wox.http.fetch_cached({ url = "http://127.0.0.1:${testPort}/fast", ttl_ms = 60000, json = true })
+    local fc_ok = fc1 ~= nil and fc1.from_cache == false and fc1.decoded ~= nil and fc1.decoded.ok == true
+      and fc2 ~= nil and fc2.from_cache == true and fc2.stale == false
+    local gof_calls = 0
+    local gof1 = wox.cache.get_or_fetch("helpertest/gof", 60000, function() gof_calls = gof_calls + 1; return { n = 42 } end)
+    local gof2 = wox.cache.get_or_fetch("helpertest/gof", 60000, function() gof_calls = gof_calls + 1; return { n = 99 } end)
+    local gof_ok = gof1 ~= nil and gof1.n == 42 and gof2 ~= nil and gof2.n == 42 and gof_calls == 1
+    local shape_ok = type(q.search) == "string" and type(q.args) == "table" and type(q.context_data) == "table"
+      and q:rest() == q.search and q.query_text == q.search
     local function b(x) return x and "1" or "0" end
     local title = "dir=" .. b(dir_ok) .. " file=" .. b(file_ok) .. " json=" .. b(json_ok)
       .. " fetch=" .. b(fetch_ok) .. " batch=" .. b(batch_ok) .. " cache=" .. b(cache_ok) .. " util=" .. b(util_ok)
-      .. " ref=" .. b(ref_ok) .. " rest=" .. b(rest_ok)
+      .. " ref=" .. b(ref_ok) .. " rest=" .. b(rest_ok) .. " fs=" .. b(fs_ok) .. " fold2=" .. b(fold2_ok)
+      .. " fuzzy=" .. b(fuzzy_ok) .. " ini=" .. b(ini_ok) .. " hk=" .. b(hk_ok) .. " fac=" .. b(factory_ok)
+      .. " fj=" .. b(fj_ok) .. " fc=" .. b(fc_ok) .. " gof=" .. b(gof_ok) .. " shape=" .. b(shape_ok)
+      .. " byid=" .. b(batch_by_id_ok) .. " fsd=" .. fs_detail
     return { { title = title, copy = "x", icon = { type = "relative", data = "helper-icon.png" } } }
   end,
 }`,
@@ -252,9 +288,103 @@ fs.writeFileSync(
 }`,
 );
 
+fs.writeFileSync(
+  path.join(scriptsDir, "debouncetest.lua"),
+  `return {
+  name = "debouncetest",
+  description = "debounce probe",
+  debounce_ms = 200,
+  on_query = function(q)
+    return { { title = "debounced:" .. q.search, copy = "x" } }
+  end,
+}`,
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "canceltest.lua"),
+  `return {
+  name = "canceltest",
+  description = "cancellation probe",
+  on_query = function(q)
+    local r = wox.http.fetch({ url = "http://127.0.0.1:${testPort}/medium", method = "GET", timeout_ms = 5000 })
+    return { { title = "canceled=" .. tostring(wox.is_canceled()) .. " fetch=" .. tostring(r and r.success), copy = "x" } }
+  end,
+}`,
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "alarmdecltest.lua"),
+  `return {
+  name = "alarmdecltest",
+  description = "declarative alarm probe",
+  alarms = { { name = "decl1", delay_ms = 250, data = { x = 9 } } },
+  on_query = function(q)
+    return { { title = "AlarmDeclProbe", copy = "x" } }
+  end,
+  on_alarm = function(a)
+    local d = a.data or {}
+    wox.toast("declalarm=" .. tostring(a.name) .. ":" .. tostring(d.x))
+  end,
+}`,
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "scopetest.lua"),
+  `return {
+  name = "scopetest",
+  description = "structured change_query + restore_cache probe",
+  on_query = function(q)
+    return {
+      {
+        title = "ScopeProbe",
+        score = 5,
+        icon = { type = "url", data = "https://example.com/favicon.ico" },
+        restore_cache = true,
+        data = { n = 5 },
+        actions = {
+          { name = "Scope", change_query = { args = { "hello" } }, default = true },
+          { name = "Page", change_query = { text = "lua scopetest ", context_data = { page = 3 } }, hotkey = "primary+shift+p" },
+        },
+      },
+    }
+  end,
+}`,
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "migtest.lua"),
+  `return {
+  name = "migtest",
+  description = "legacy migration probe",
+  on_query = function(q)
+    return { { title = "MigProbe", copy = "x" } }
+  end,
+  on_restore = function(req)
+    local d = req.data or {}
+    return { title = "Mig:" .. tostring(d.cfg and d.cfg.retries) .. ":" .. type(d.cfg) }
+  end,
+}`,
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "defertest.lua"),
+  `return {
+  name = "defertest",
+  description = "wox.defer probe",
+  on_query = function(q)
+    return { { title = "DeferProbe", actions = { { name = "Later", action = "later", default = true } } } }
+  end,
+  actions = {
+    later = function(ctx)
+      local r = wox.defer("filled", 100, { msg = "hi" })
+      return { toast = "deferred=" .. tostring(r.success) }
+    end,
+    filled = function(ctx)
+      wox.toast("filled=" .. tostring(ctx.data and ctx.data.msg))
+      return {}
+    end,
+  },
+}`,
+);
+
 const calls = { toast: [], copy: [], log: [], changeQuery: [] };
 const fakeApi = {
-  Log: async () => {},
+  Log: async (_ctx, level, msg) => { calls.log.push(`${level}: ${msg}`); },
   GetTranslation: async (_ctx, key) => key,
   GetSetting: async (_ctx, key) => (key === "scriptsDir" ? scriptsDir : ""),
   SaveSetting: async () => {},
@@ -427,7 +557,7 @@ res = await queryFn(ctx, {
 });
 assert.equal(
   res.Results[0]?.Title,
-  "dir=1 file=1 json=1 fetch=1 batch=1 cache=1 util=1 ref=1 rest=1",
+  "dir=1 file=1 json=1 fetch=1 batch=1 cache=1 util=1 ref=1 rest=1 fs=1 fold2=1 fuzzy=1 ini=1 hk=1 fac=1 fj=1 fc=1 gof=1 shape=1 byid=1 fsd=1111",
   `ease helpers probe, got ${res.Results[0]?.Title} / ${res.Results[0]?.SubTitle}`,
 );
 const helperIcon = res.Results[0]?.Icon;
@@ -545,6 +675,110 @@ res = await queryFn(ctx, {
   Type: "input", TriggerKeyword: "lua", Command: "", Search: "fasttest", RawQuery: "lua fasttest",
 });
 assert.equal(res.Results[0]?.Title, "fetch=true", `un-budgeted fast fetch succeeds, got ${res.Results[0]?.Title}`);
+
+// debounce: a second query inside the window cancels the waiting one
+{
+  const q = (s) => queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: s, RawQuery: "lua " + s,
+  });
+  const p1 = q("debouncetest one");
+  await new Promise((r) => setTimeout(r, 60));
+  const p2 = q("debouncetest two");
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.Results.length, 0, "debounced (superseded) query returns empty");
+  assert.equal(r2.Results[0]?.Title, "debounced:two", "latest debounced query runs");
+}
+
+// cancellation: wox.is_canceled() flips when a newer query supersedes
+{
+  const q = () => queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "canceltest", RawQuery: "lua canceltest",
+  });
+  const p1 = q();
+  await new Promise((r) => setTimeout(r, 200));
+  const p2 = q();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.Results[0]?.Title, "canceled=true fetch=true", `superseded query sees cancellation, got ${r1.Results[0]?.Title}`);
+  assert.equal(r2.Results[0]?.Title, "canceled=false fetch=true", `latest query is not canceled, got ${r2.Results[0]?.Title}`);
+}
+
+// structured change_query: host fills the lua prefix; context_data and
+// normalized hotkeys pass through; restore_cache rebuilds without on_restore
+{
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "scopetest", RawQuery: "lua scopetest",
+  });
+  const probe = res.Results.find((r) => r.Title === "ScopeProbe");
+  assert.ok(probe, "scopetest result present");
+  assert.ok(probe.Restore?.Data?.["__wox_restore_spec"], "restore_cache snapshot stored in Restore.Data");
+  const scopeAction = probe.Actions.find((a) => a.Name === "Scope");
+  await scopeAction.Action(ctx, {});
+  assert.equal(calls.changeQuery.at(-1)?.QueryText, "lua scopetest hello", "structured change_query fills the lua prefix");
+  const pageAction = probe.Actions.find((a) => a.Name === "Page");
+  assert.equal(pageAction?.Hotkey, "ctrl+shift+p", "primary+ hotkey normalized to(ctrl on windows)");
+  await pageAction.Action(ctx, {});
+  assert.equal(calls.changeQuery.at(-1)?.QueryText, "lua scopetest ", "text change_query verbatim");
+  assert.equal(calls.changeQuery.at(-1)?.ContextData?.page, 3, "context_data passed to ChangeQuery");
+  const restoredScope = await plugin.restoreQueryResult(ctx, {
+    Data: probe.Restore.Data,
+    Title: "ScopeProbe",
+    SubTitle: "",
+    IdentityKey: probe.IdentityKey,
+  });
+  assert.equal(restoredScope?.Title, "ScopeProbe", "restore_cache rebuilds the result without on_restore");
+  assert.ok(restoredScope?.Actions?.some((a) => a.Name === "Scope"), "restored result keeps its actions");
+}
+
+// doctor lint: score floor + ICO url icon warnings from the scopetest query
+{
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "doctor", RawQuery: "lua doctor",
+  });
+  const doctorLint = res.Results[0]?.Preview?.PreviewData ?? "";
+  assert.ok(doctorLint.includes("Lint warnings"), `doctor shows lint section, got: ${doctorLint.slice(0, 400)}`);
+  assert.ok(doctorLint.includes(".ico"), `doctor warns about ICO url icon, got: ${doctorLint.slice(0, 400)}`);
+  assert.ok(doctorLint.includes("boost floor"), `doctor warns about score floor, got: ${doctorLint.slice(0, 400)}`);
+}
+
+// legacy MRU migration: JSON-string table fields decode on restore only
+{
+  const migScriptId = `dir:${path.join(scriptsDir, "migtest.lua")}`;
+  const migrated = await plugin.restoreQueryResult(ctx, {
+    Data: {
+      script_id: migScriptId,
+      command: "migtest",
+      identity: "mig:1",
+      cfg: JSON.stringify({ retries: 4 }),
+    },
+    Title: "MigProbe",
+    SubTitle: "",
+    IdentityKey: "mig:1",
+  });
+  assert.equal(migrated?.Title, "Mig:4:table", `legacy JSON-string field migrated on restore, got ${migrated?.Title}`);
+}
+
+// declarative alarms: registered from the spec at load, fired with a.data
+// as authored and a.name as authored (not the namespaced store key)
+{
+  const decl = calls.toast.find((t) => String(t.Message ?? "").startsWith("declalarm="));
+  assert.ok(decl, `declarative alarm fired, toasts: ${calls.toast.map((t) => t.Message).join(" | ")}`);
+  assert.equal(decl.Message, "declalarm=decl1:9", "declarative alarm name/payload as authored");
+}
+
+// wox.defer: action schedules a named handler via alarm dispatch
+{
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "defertest", RawQuery: "lua defertest",
+  });
+  const later = res.Results[0]?.Actions?.find((a) => a.IsDefault) ?? res.Results[0]?.Actions?.[0];
+  await later.Action(ctx, {});
+  assert.equal(calls.toast.at(-1)?.Message, "deferred=true", "defer scheduled from action");
+  await new Promise((r) => setTimeout(r, 500));
+  assert.ok(
+    calls.toast.some((t) => t.Message === "filled=hi"),
+    `deferred handler ran, toasts: ${calls.toast.map((t) => t.Message).join(" | ")} logs: ${calls.log.join(" | ")}`,
+  );
+}
 
 slowServer.close();
 slowServer.closeAllConnections?.();

@@ -4,6 +4,7 @@ import { spawn } from "child_process";
 import type { CommandMeta, DiscoveredScript, Registry } from "./discover";
 import { scriptDirOf, visibleInListing } from "./discover";
 import type { PluginSettings } from "./settings";
+import { runtime } from "./wox";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -32,6 +33,62 @@ export interface ResultDeps {
     hook: string,
     args: unknown[],
   ) => Promise<unknown>;
+}
+
+// Runtime lint warnings collected while building responses (surfaced by
+// `lua doctor`). Drained by the plugin after each query so a warning shows
+// up once, attached to the script that produced it.
+const lintWarnings: string[] = [];
+export function drainLintWarnings(): string[] {
+  const out = [...lintWarnings];
+  lintWarnings.length = 0;
+  return out;
+}
+function lint(msg: string): void {
+  if (!lintWarnings.includes(msg)) lintWarnings.push(msg);
+}
+
+/**
+ * Normalize a script hotkey string: `primary`/`mod`/`meta`/`command`/`super`
+ * become the platform's main modifier (`cmd` on macOS, `ctrl` elsewhere).
+ * Other tokens pass through unchanged.
+ */
+export function normalizeHotkey(h: unknown): string | undefined {
+  if (typeof h !== "string" || !h) return undefined;
+  const darwin = runtime.platform === "darwin" || process.platform === "darwin";
+  const primary = darwin ? "cmd" : "ctrl";
+  return h
+    .split("+")
+    .map((tok) => {
+      const t = tok.trim();
+      const low = t.toLowerCase();
+      if (["primary", "mod", "meta", "command", "super", "win"].includes(low)) return primary;
+      if (low === "option") return "alt";
+      return t;
+    })
+    .join("+");
+}
+
+/**
+ * Build the query text for a structured change_query spec:
+ * `{ text = "…" }` verbatim, else `lua <command> <args>` where command
+ * "self" (or omitted) means the calling command.
+ */
+export function scopeQueryText(
+  spec: Record<string, unknown>,
+  currentCommand: string,
+): string {
+  if (typeof spec.text === "string") return spec.text;
+  const cmd = typeof spec.command === "string" && spec.command && spec.command !== "self"
+    ? spec.command
+    : currentCommand;
+  const prefix = cmd ? `lua ${cmd} ` : "";
+  const args = Array.isArray(spec.args)
+    ? (spec.args as unknown[]).map(String).join(" ")
+    : typeof spec.args === "string"
+      ? spec.args
+      : "";
+  return args ? prefix + args : prefix;
 }
 
 export function truncate(s: string, max: number): string {
@@ -215,7 +272,7 @@ function encodeDataValue(val: unknown): string {
   return DATA_TYPE_PREFIX + JSON.stringify(val);
 }
 
-export function decodeDataMap(v: unknown): Record<string, unknown> {
+export function decodeDataMap(v: unknown, migrateLegacyJson = false): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (v && typeof v === "object" && !Array.isArray(v)) {
     for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
@@ -225,6 +282,24 @@ export function decodeDataMap(v: unknown): Record<string, unknown> {
           continue;
         } catch {
           /* fall through: return the raw string */
+        }
+      }
+      // Restore-time migration only: pre-typed-data MRU entries stored
+      // table fields as JSON strings. Actions keep strict typing so a
+      // legitimately JSON-looking string field is never reinterpreted.
+      if (
+        migrateLegacyJson &&
+        typeof val === "string" &&
+        (val.startsWith("{") || val.startsWith("["))
+      ) {
+        try {
+          const parsed = JSON.parse(val);
+          if (parsed && typeof parsed === "object") {
+            out[k] = parsed;
+            continue;
+          }
+        } catch {
+          /* not JSON: keep the string */
         }
       }
       out[k] = val;
@@ -243,7 +318,7 @@ function dataStringMap(v: unknown): Record<string, string> {
   return out;
 }
 
-function builtinFromActionSpec(spec: Record<string, unknown>): Record<string, unknown> | undefined {
+function builtinFromActionSpec(spec: Record<string, unknown>, currentCommand = ""): Record<string, unknown> | undefined {
   const copy = joptStr(spec, "copy");
   if (copy !== undefined) {
     const b: Record<string, unknown> = { copy };
@@ -257,6 +332,13 @@ function builtinFromActionSpec(spec: Record<string, unknown>): Record<string, un
   if (q !== undefined) {
     const b: Record<string, unknown> = { change_query: q };
     if (spec.refinements !== undefined) b.refinements = spec.refinements;
+    return b;
+  }
+  if (spec.change_query && typeof spec.change_query === "object" && !Array.isArray(spec.change_query)) {
+    const cq = spec.change_query as Record<string, unknown>;
+    const b: Record<string, unknown> = { change_query: scopeQueryText(cq, currentCommand) };
+    if (cq.refinements !== undefined) b.refinements = cq.refinements;
+    if (cq.context_data !== undefined) b.context_data = cq.context_data;
     return b;
   }
   if (jbool(spec, "refresh")) return { refresh: true, preserve: jbool(spec, "preserve", true) };
@@ -276,7 +358,10 @@ function buildAction(
   idx: number,
 ): Any | undefined {
   const name = joptStr(spec, "name") ?? joptStr(spec, "title") ?? joptStr(spec, "label");
-  if (!name || !name.trim()) return undefined;
+  if (!name || !name.trim()) {
+    lint(`action without a name dropped (script=${inv.label}, command=${inv.command})`);
+    return undefined;
+  }
   const fnName =
     joptStr(spec, "action") ?? joptStr(spec, "run") ?? joptStr(spec, "fn") ?? joptStr(spec, "hook");
 
@@ -299,7 +384,7 @@ function buildAction(
     result: { title: resultTitle, subtitle: resultSubtitle, id: resultId },
     env: inv.envJson,
   };
-  const builtin = builtinFromActionSpec(spec);
+  const builtin = builtinFromActionSpec(spec, inv.command);
   if (builtin) payload.builtin = builtin;
   else if (!fnName) payload.builtin = { copy: resultTitle };
   if (fnName) payload.action = fnName;
@@ -311,7 +396,7 @@ function buildAction(
     ? (spec.search_aliases as unknown[]).filter((x): x is string => typeof x === "string")
     : undefined;
   const isDefault = jbool(spec, "default") || jbool(spec, "is_default");
-  const hotkey = joptStr(spec, "hotkey");
+  const hotkey = normalizeHotkey(jstr(spec, "hotkey"));
 
   const formSpecsRaw = Array.isArray(spec.form) ? spec.form : Array.isArray(spec.fields) ? spec.fields : [];
   const wantForm = formSpecsRaw.length > 0 || spec.form === true;
@@ -376,6 +461,21 @@ function tailsFromSpec(spec: Record<string, unknown>, baseDir?: string): Any[] {
   return out;
 }
 
+export const RESTORE_SPEC_KEY = "__wox_restore_spec";
+
+function restoreSnapshotData(spec: Record<string, unknown>, inv: Invocation): Record<string, string> {
+  try {
+    const snapshot = JSON.stringify(spec);
+    if (snapshot.length > 32_768) {
+      lint(`restore_cache snapshot too large (${snapshot.length} bytes), skipped (script=${inv.label})`);
+      return {};
+    }
+    return { [RESTORE_SPEC_KEY]: snapshot };
+  } catch {
+    return {};
+  }
+}
+
 export function resultFromSpec(
   deps: ResultDeps,
   inv: Invocation,
@@ -383,7 +483,22 @@ export function resultFromSpec(
   idx: number,
 ): Any | undefined {
   const title = joptStr(spec, "title") ?? joptStr(spec, "text") ?? joptStr(spec, "name");
-  if (!title) return undefined;
+  if (!title) {
+    lint(`result without a title dropped (script=${inv.label}, command=${inv.command})`);
+    return undefined;
+  }
+  if (typeof spec.score === "number" && spec.score > 0 && spec.score < 1_000_000) {
+    lint(`explicit score ${spec.score} is below the 1,000,000 boost floor and will be flattened in global search (script=${inv.label})`);
+  }
+  const iconSpec = spec.icon as Record<string, unknown> | string | undefined;
+  const iconUrl = typeof iconSpec === "string"
+    ? (iconSpec.startsWith("url:") ? iconSpec.slice(4) : "")
+    : typeof iconSpec?.data === "string" && jstr(iconSpec, "type") === "url"
+      ? (iconSpec.data as string)
+      : "";
+  if (/\.ico($|[?#])/i.test(iconUrl)) {
+    lint(`url icon serves .ico, which does not decode for result icons; use PNG or inline base64 instead (script=${inv.label}): ${iconUrl}`);
+  }
   const subtitle =
     joptStr(spec, "subtitle") ?? joptStr(spec, "sub_title") ?? joptStr(spec, "description") ?? "";
   const id = joptStr(spec, "id") ?? `lua:${inv.label}:${inv.command}:${idx}`;
@@ -470,6 +585,10 @@ export function resultFromSpec(
         command: inv.command,
         identity: identityKey,
         q: JSON.stringify(inv.queryJson),
+        // Opt-in (`restore_cache = true` on the result): snapshot the whole
+        // result spec so restore can rebuild it verbatim without the script
+        // maintaining a separate on_restore + flattened data schema.
+        ...(jbool(spec, "restore_cache") ? restoreSnapshotData(spec, inv) : {}),
       },
       Dynamic: jbool(spec, "dynamic"),
       ExcludeFromHomepage: jbool(spec, "exclude_from_homepage"),
@@ -507,7 +626,7 @@ function refinementsFromSpec(v: unknown, baseDir?: string): Any[] {
       DefaultValue: Array.isArray(r.default_value)
         ? (r.default_value as unknown[]).filter((x) => typeof x === "string")
         : undefined,
-      Hotkey: joptStr(r, "hotkey") ?? "",
+      Hotkey: normalizeHotkey(jstr(r, "hotkey")) ?? "",
       Persist: jbool(r, "persist"),
     });
   }
@@ -983,6 +1102,8 @@ return {
   persist = true,              -- optional: pooled engine; wox.persist survives calls
   timeout_ms = 10000,          -- optional: budget (ms) for every hook of this command
   budgets = { query = 2000, action = 30000 }, -- optional per-hook budgets (query/action/tick/alarm/restore/tool/result_action)
+  debounce_ms = 150,        -- optional: coalesce fast typing; superseded queries are canceled (wox.is_canceled())
+  alarms = { { name = "refresh", period_ms = 86400000, data = {} } }, -- optional declarative alarms (registered at load)
 
   on_query = function(q)
     -- q.args (array), q:rest() (joined), q.search, q.raw_query,
@@ -1021,7 +1142,8 @@ return {
 Result fields: \`title\` (required), \`subtitle\`, \`icon\`, \`id\`, \`score\`,
 \`group\`, \`tails = { "text", { image = …, tooltip = … } }\`,
 \`preview = { type = "text|markdown|image|url|file|woxview", data = … }\`,
-\`identity_key\`, \`dynamic\`, \`exclude_from_homepage\`.
+\`identity_key\`, \`dynamic\`, \`exclude_from_homepage\`,
+\`restore_cache = true\` (snapshot this result so restore rebuilds it verbatim — no on_restore needed).
 Scores are relative within a command's results: for an explicitly invoked
 command the plugin adds a 1,000,000 boost on top of the authored score, so
 authored differences (e.g. 30 vs 10) keep their order.
@@ -1042,18 +1164,28 @@ the same (\`wox.script_dir()\`).
   \`wox.window.create/show/hide/close/set_options/content_*/get_bounds/save_file\`
 - Clipboard/launch: \`wox.copy\`, \`wox.open_url\`, \`wox.exec(cmd)\`, \`wox.spawn(exe, args)\`
 - Network: \`wox.http.fetch{…}\`, \`wox.http.fetch_batch{…}\` (per-request
-  \`id\`/\`key\` is echoed on each result), \`wox.http.fetch_json(url)\`
-  (decoded, or nil+err+raw-response), \`wox.download.start{…}\`
+  \`id\`/\`key\` is echoed on each result; result also has \`by_id\`),
+  \`wox.http.fetch_json(url)\` (decoded, or nil+err+raw-response; extra
+  returns are always raw-response + body), \`wox.http.fetch_cached{url, ttl_ms, stale_if_error, retry_after_ms, retries, force, json}\`
+  (TTL cache + stale fallback in one call), \`wox.download.start{…}\`
   (with \`on_progress\` hook), \`wox.archive.open/read_next/close\`
-- Files: \`wox.fs.list_dir/stat/read_file/open_folder/…\` (relative paths
+- Files: \`wox.fs.list_dir/stat/read_file/write_file/read_text/exists/is_dir/exists_any/stat_many/open_folder/…\` (relative paths
   resolve against the script folder), \`wox.data.read/write/delete/list/copy_to\`,
-  \`wox.cache.read/write/delete\`, \`wox.cache.read_json/write_json\`
+  \`wox.cache.read/write/delete\`, \`wox.cache.read_json/write_json\`,
+  \`wox.cache.get_or_fetch(key, ttl_ms, fn)\` (fresh -> fn -> stale)
 - State: \`wox.setting.get/set/list/set_many\`, \`wox.db.exec/query/delete/rename\`
   (private SQLite), \`wox.match(query, candidates)\`, \`wox.json.encode/decode\`
   (decode returns plain Lua tables), \`wox.json.to_lua(v)\`,
   \`wox.util.trim/truncate/fold/cap_first/is_table/percent_encode/replace_all/contains/starts_with/ends_with/split\`,
-  \`q:refinement(id)\`
+  \`wox.util.fuzzy_score(tokens, fields)\` / \`fuzzy_match\` (folded multi-token AND scoring),
+  \`wox.util.parse_ini(text, section?)\`, \`wox.util.normalize_hotkey\`, \`wox.util.favicon_url(host)\`,
+  \`q:refinement(id)\`, \`q.search\`/\`q.args\`/\`q.context_data\` (always present)
+- Factories: \`wox.preview.markdown(title, fields, opts)\`,
+  \`wox.action.copy(text, opts)\` / \`wox.action.open(url, opts)\`,
+  \`wox.result.error(title, err, opts)\`
 - Time/misc: \`wox.alarm.create/clear/get/list/clear_all\`,
+  \`wox.defer(fn, delay_ms, data)\` (run actions[fn] later; pair with \`wox.update_result\`),
+  \`wox.is_canceled()\` (true when a newer query superseded this one),
   \`wox.audio.play/effect/control/state\`, \`wox.keep_alive_acquire/release\`,
   \`wox.now()\`, \`wox.env()\`, \`wox.log(level, msg)\`
 - Lua stdlib: full 5.4 (string patterns, table, math, utf8, coroutine,
@@ -1129,8 +1261,13 @@ export function doctorResults(
   registry: Registry,
   platform: string,
   pluginDir: string,
+  extraWarnings: string[] = [],
 ): Any[] {
   const libraryCount = registry.scripts.filter((s) => s.library).length;
+  const metaWarnings = registry.commands.flatMap((c) =>
+    c.warnings.map((w) => `${c.scriptLabel}.lua (${c.name}): ${w}`),
+  );
+  const allWarnings = [...new Set([...metaWarnings, ...extraWarnings])];
   const details = [
     "# LuaScripts doctor",
     "",
@@ -1142,6 +1279,9 @@ export function doctorResults(
     "",
     registry.errors.length
       ? `## Script errors\n\n${registry.errors.map((e) => `- \`${e.stem}.lua\`: ${e.message}`).join("\n")}`
+      : "",
+    allWarnings.length
+      ? `\n## Lint warnings\n\n${allWarnings.map((w) => `- ${w}`).join("\n")}`
       : "",
   ].join("\n");
   const items: Any[] = [

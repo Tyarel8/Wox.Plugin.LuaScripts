@@ -61,7 +61,7 @@ function ok(extra: Obj = {}): Obj {
 const MUTATING = new Set([
   "toast", "copy", "open_url", "http_fetch", "http_fetch_batch", "download_start",
   "cache_write", "cache_delete", "data_write", "data_delete", "data_copy_to",
-  "db_exec", "db_delete", "db_rename", "fs_open_folder", "fs_request_permission",
+  "db_exec", "db_delete", "db_rename", "fs_open_folder", "fs_write_file", "fs_request_permission",
   "fs_revoke_permission", "net_request_permission", "net_revoke_permission",
   "alarm_create", "alarm_clear", "alarm_clear_all", "audio_play", "audio_effect",
   "audio_control", "window_create", "window_show", "window_hide", "window_close",
@@ -132,7 +132,10 @@ type AlarmFire = (a: {
   missed: boolean;
 }) => void;
 
+let alarmFire: AlarmFire | null = null;
+
 export function initAlarms(fire: AlarmFire) {
+  alarmFire = fire;
   try {
     const raw = fs.readFileSync(alarmsFile(), "utf-8");
     const list = JSON.parse(raw) as Array<Omit<AlarmEntry, "timer">>;
@@ -191,6 +194,74 @@ export function unwrapAlarmPayload(data: string): unknown {
     return (parsed as Obj).payload ?? null;
   }
   return parsed;
+}
+
+export interface DeclarativeAlarmSpec {
+  /** Script stem (alarm routing label). */
+  label: string;
+  command: string;
+  /** Script-authored alarm name (the Map key is namespaced with the label). */
+  name: string;
+  periodMs: number;
+  delayMs: number;
+  data: unknown;
+  /** Stable hash of the entry; unchanged entries keep their schedule. */
+  hash: string;
+}
+
+const declarativeHashes = new Map<string, string>();
+/** One-shot declarative alarms that already fired this session; rescan
+ *  sync must not re-arm them just because the fired entry left the store. */
+const declarativeFired = new Set<string>();
+
+/**
+ * Reconcile spec-declared alarms (`alarms = {{name=…, period_ms=…}}` in a
+ * command spec) with the persisted alarm store. Called after every rescan:
+ * entries whose hash is unchanged — or that were reloaded from alarms.json
+ * after a restart — keep their existing schedule instead of being re-armed
+ * on every query. Entries removed from specs are cleared.
+ */
+export function syncDeclarativeAlarms(list: DeclarativeAlarmSpec[]): void {
+  if (!alarmFire) return;
+  const wanted = new Set(list.map((a) => `${a.label}:${a.name}`));
+  for (const key of [...declarativeHashes.keys()]) {
+    if (!wanted.has(key)) {
+      const entry = alarms.get(key);
+      if (entry?.timer) clearTimeout(entry.timer);
+      alarms.delete(key);
+      declarativeHashes.delete(key);
+    }
+  }
+  for (const a of list) {
+    const key = `${a.label}:${a.name}`;
+    if (declarativeFired.has(key) && declarativeHashes.get(key) === a.hash) continue;
+    const existing = alarms.get(key);
+    if (existing && declarativeHashes.get(key) === a.hash) continue;
+    if (existing && !declarativeHashes.has(key)) {
+      // Reloaded from alarms.json this session; keep its schedule.
+      declarativeHashes.set(key, a.hash);
+      continue;
+    }
+    const now = Date.now();
+    const periodMs = a.periodMs > 0 ? a.periodMs : 0;
+    const fireAt = a.delayMs > 0 ? now + a.delayMs : periodMs > 0 ? now + periodMs : now;
+    const payload = JSON.stringify({
+      script: a.label,
+      command: a.command,
+      payload: a.data ?? null,
+      alarm_name: a.name,
+    });
+    if (existing?.timer) clearTimeout(existing.timer);
+    alarms.set(key, { name: key, fireAt, periodMs, data: payload });
+    declarativeHashes.set(key, a.hash);
+    const fire = alarmFire;
+    const oneShot = periodMs === 0;
+    armAlarm(key, (alarm) => {
+      if (oneShot) declarativeFired.add(key);
+      fire({ ...alarm, name: a.name });
+    });
+  }
+  persistAlarms();
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +386,7 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
   // sync helpers -------------------------------------------------------------
   g.set("__wox_script_dir", host.scriptDir ?? "");
   reg("__host_now", () => Date.now());
+  reg("__host_is_canceled", () => host.cancelToken?.canceled === true);
   reg("__host_env", () => host.envJson ?? {});
   reg("__host_plugin_dir", () => runtime.pluginDir);
   reg("__host_platform", () => runtime.platform);
@@ -695,6 +767,19 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
       });
     } catch (e) { return fail(String(e)); }
   });
+  reg("__host_fs_write_file", gated("fs_write_file", async (optsRaw: unknown) => {
+    const o = asObj(optsRaw);
+    const p = pathArg(optsRaw);
+    if (!p) return fail("fs_write_file: path is required");
+    try {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      const text = o.data_base64 !== undefined || o.base64 !== undefined
+        ? Buffer.from(str(o.data_base64 ?? o.base64), "base64")
+        : Buffer.from(str(o.text ?? o.data), "utf-8");
+      fs.writeFileSync(p, text);
+      return ok({ path: p, size: text.length });
+    } catch (e) { return fail(String(e)); }
+  }));
   reg("__host_fs_open_folder", gated("fs_open_folder", async (optsRaw: unknown) => {
     const o = asObj(optsRaw);
     const target = str(o.path);

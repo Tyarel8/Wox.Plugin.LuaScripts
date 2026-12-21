@@ -32,6 +32,12 @@ export interface RunState {
    * `wox.persist` state survives between invocations. Undefined = fresh VM.
    */
   poolKey?: string;
+  /**
+   * Cancellation token for this invocation (query hooks): flipped to
+   * canceled when a newer query for the same command supersedes this one.
+   * Scripts poll it via wox.is_canceled().
+   */
+  cancelToken?: { canceled: boolean };
 }
 
 export interface HostContext {
@@ -51,6 +57,8 @@ export interface HostContext {
   cacheDir: string;
   /** Directory containing the running script ("" for snippets/unknown). */
   scriptDir: string;
+  /** See RunState.cancelToken; read by __host_is_canceled. */
+  cancelToken?: { canceled: boolean };
 }
 
 const FACTORY = new LuaFactory(path.join(__dirname, "glue.wasm"));

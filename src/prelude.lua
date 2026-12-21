@@ -156,10 +156,149 @@ wox.http.fetch_json = function(url, opts)
 	end
 	local ok, data = pcall(wox.json.decode, res.body or "")
 	if not ok then
-		return nil, "invalid JSON: " .. tostring(data), res
+		return nil, "invalid JSON: " .. tostring(data), res, res.body
 	end
-	return data
+	-- Always return the raw response (and body) as extra values so callers
+	-- can cache the verbatim payload or inspect status/headers on success
+	-- without dropping down to raw wox.http.fetch.
+	return data, nil, res, res.body
 end
+-- fetch_batch is rewrapped after to_lua is defined (below) to add a by_id
+-- index; keep a handle on the host-backed version here.
+local fetch_batch_host = wox.http.fetch_batch
+
+local function fnv_hash(s)
+	local h = 2166136261
+	for i = 1, #s do
+		h = ((h ~ s:byte(i)) * 16777619) & 0xffffffff
+	end
+	return string.format("%08x", h)
+end
+
+-- fetch_cached(req): wox.http.fetch + TTL cache + stale-on-error fallback,
+-- the pattern scripts otherwise reimplement per API. Options extend the
+-- fetch request table: ttl_ms (60000), cache_key, stale_if_error (true),
+-- retry_after_ms (throttle after a failed attempt), retries (0), force,
+-- json (decode body into res.decoded on success). Always returns a
+-- fetch-style result table with from_cache/stale flags.
+wox.http.fetch_cached = function(req)
+	req = req or {}
+	local url = req.url or ""
+	local ttl_ms = req.ttl_ms or 60000
+	local stale_if_error = req.stale_if_error ~= false
+	local key = req.cache_key or ("httpcache/" .. fnv_hash(
+		(req.method or "GET") .. "\n" .. url .. "\n" .. (req.body or "")))
+	local meta_key = key .. "#meta"
+	local now = wox.now()
+	local env = wox.cache.read_json(key)
+	local have_env = type(env) == "table" and env.body ~= nil
+	local function from_env(stale, throttled)
+		local r = {
+			success = true,
+			status_code = env.status_code or 200,
+			headers = env.headers or {},
+			body = env.body or "",
+			body_base64 = env.body_base64 or "",
+			final_url = url,
+			err_code = "",
+			err_msg = "",
+			from_cache = true,
+			stale = stale == true,
+			throttled = throttled == true,
+		}
+		if req.json then
+			local okd, decoded = pcall(wox.json.decode, r.body)
+			if okd then r.decoded = decoded end
+		end
+		return r
+	end
+	if have_env and not req.force and (now - (env.at or 0)) < ttl_ms then
+		return from_env(false)
+	end
+	if not req.force and req.retry_after_ms then
+		local meta = wox.cache.read_json(meta_key)
+		if type(meta) == "table" and meta.last_attempt_ms and (now - meta.last_attempt_ms) < req.retry_after_ms then
+			if have_env and stale_if_error then return from_env(true, true) end
+			return { success = false, status_code = 0, body = "", headers = {}, err_code = "throttled", err_msg = "fetch throttled", from_cache = have_env, stale = false, throttled = true }
+		end
+	end
+	-- Record the attempt before fetching, so a killed invocation still throttles.
+	pcall(wox.cache.write_json, meta_key, { last_attempt_ms = now })
+	local res
+	local attempts = 1 + (req.retries or 0)
+	for _ = 1, attempts do
+		res = wox.http.fetch({
+			url = url,
+			method = req.method,
+			headers = req.headers,
+			body = req.body,
+			body_base64 = req.body_base64,
+			timeout_ms = req.timeout_ms,
+			response_binary = req.response_binary,
+			id = req.id,
+		})
+		local status = res and res.status_code or 0
+		if res and res.success and status >= 200 and status < 300 then break end
+	end
+	if res and res.success then
+		local status = res.status_code or 0
+		if status >= 200 and status < 300 then
+			pcall(wox.cache.write_json, key, {
+				at = wox.now(),
+				status_code = status,
+				body = res.body or "",
+				body_base64 = res.body_base64 or "",
+				headers = res.headers or {},
+			})
+			res.from_cache = false
+			res.stale = false
+			if req.json then
+				local okd, decoded = pcall(wox.json.decode, res.body or "")
+				if okd then res.decoded = decoded end
+			end
+			return res
+		end
+	end
+	if have_env and stale_if_error then
+		local r = from_env(true)
+		if res then
+			r.err_msg = (res.err_msg and res.err_msg ~= "" and res.err_msg) or res.err_code or ""
+			if (res.status_code or 0) ~= 0 then r.status_code = res.status_code end
+		end
+		return r
+	end
+	if type(res) == "table" then
+		res.from_cache = false
+		res.stale = false
+		return res
+	end
+	return { success = false, status_code = 0, body = "", headers = {}, err_code = "network_error", err_msg = "fetch failed", from_cache = false, stale = false }
+end
+
+-- cache.get_or_fetch(key, ttl_ms, fn) or (key, {ttl_ms=…, fn=…}):
+-- fresh cached value -> fn() result (stored) -> stale value on fn error.
+-- Returns value, err, stale.
+wox.cache.get_or_fetch = function(key, ttl_ms, fn)
+	if type(ttl_ms) == "table" then
+		fn = ttl_ms.fn
+		ttl_ms = ttl_ms.ttl_ms or 60000
+	end
+	local env = wox.cache.read_json(key)
+	local have = type(env) == "table" and env.value ~= nil
+	if have and (wox.now() - (env.at or 0)) < (ttl_ms or 60000) then
+		return env.value, nil, false
+	end
+	local v, err = fn()
+	if v ~= nil then
+		pcall(wox.cache.write_json, key, { at = wox.now(), value = v })
+		return v, nil, false
+	end
+	if have then
+		return env.value, err or "fetch failed", true
+	end
+	return nil, err, false
+end
+
 wox.net = {
 	request_permission = A(__host_net_request_permission),
 	list_permissions = A(__host_net_list_permissions),
@@ -195,6 +334,9 @@ local function resolve_script_path(p)
 end
 
 local function with_resolved_path(req)
+	if type(req) == "string" then
+		return resolve_script_path(req)
+	end
 	if type(req) ~= "table" or type(req.path) ~= "string" then
 		return req
 	end
@@ -220,11 +362,45 @@ wox.fs = {
 	read_file = function(req)
 		return fs_read_file(with_resolved_path(req))
 	end,
+	write_file = A(__host_fs_write_file),
 	open_folder = A(__host_fs_open_folder),
 	request_permission = A(__host_fs_request_permission),
 	list_permissions = A(__host_fs_list_permissions),
 	revoke_permission = A(__host_fs_revoke_permission),
 }
+
+-- fs conveniences: boolean checks and text IO without result-table plumbing.
+wox.fs.exists = function(p)
+	local st = wox.fs.stat(p)
+	return (type(st) == "table" or type(st) == "userdata") and st.exists == true and st.is_dir ~= true
+end
+wox.fs.is_dir = function(p)
+	local st = wox.fs.stat(p)
+	return (type(st) == "table" or type(st) == "userdata") and st.exists == true and st.is_dir == true
+end
+wox.fs.read_text = function(p, max_bytes)
+	local r = wox.fs.read_file({ path = p, max_bytes = max_bytes or 262144 })
+	if (type(r) ~= "table" and type(r) ~= "userdata") or r.success == false or type(r.data) ~= "string" then
+		return nil
+	end
+	return r.data
+end
+wox.fs.write_text = function(p, text)
+	return wox.fs.write_file({ path = p, text = tostring(text or "") })
+end
+wox.fs.exists_any = function(paths)
+	for _, p in ipairs(paths or {}) do
+		if wox.fs.exists(p) then return p end
+	end
+	return nil
+end
+wox.fs.stat_many = function(paths)
+	local out = {}
+	for i, p in ipairs(paths or {}) do
+		out[i] = wox.fs.stat(p)
+	end
+	return out
+end
 
 -- UI / clipboard / launch ----------------------------------------------------
 wox.copy = A(__host_copy)
@@ -325,6 +501,76 @@ wox.json = {
 	to_lua = to_lua,
 }
 
+-- fetch_batch gains a by_id index (results stay positional too) plus counts.
+wox.http.fetch_batch = function(req)
+	local res = fetch_batch_host(req)
+	local plain = to_lua(res)
+	if type(plain) == "table" and type(plain.results) == "table" then
+		local by_id, ok_count = {}, 0
+		for _, r in ipairs(plain.results) do
+			if type(r) == "table" then
+				if r.success then ok_count = ok_count + 1 end
+				local id = r.id
+				if id and id ~= "" then by_id[id] = r end
+			end
+		end
+		plain.by_id = by_id
+		plain.ok_count = ok_count
+		plain.total = #plain.results
+		return plain
+	end
+	return res
+end
+
+-- Accent-folding map for wox.util.fold: Latin-1 Supplement and Latin
+-- Extended-A letters fold to their ASCII base (multi-char where needed).
+local fold_map = {}
+local function fold_range(lo, hi, base)
+	for cp = lo, hi do fold_map[cp] = base end
+end
+fold_range(0xC0, 0xC5, "a"); fold_range(0xC8, 0xCB, "e"); fold_range(0xCC, 0xCF, "i")
+fold_range(0xD2, 0xD6, "o"); fold_range(0xD9, 0xDC, "u")
+fold_range(0xE0, 0xE5, "a"); fold_range(0xE8, 0xEB, "e"); fold_range(0xEC, 0xEF, "i")
+fold_range(0xF2, 0xF6, "o"); fold_range(0xF9, 0xFC, "u"); fold_range(0xFD, 0xFD, "y")
+fold_map[0xC6] = "ae"; fold_map[0xE6] = "ae"
+fold_map[0xC7] = "c"; fold_map[0xE7] = "c"
+fold_map[0xD0] = "d"; fold_map[0xF0] = "d"
+fold_map[0xD1] = "n"; fold_map[0xF1] = "n"
+fold_map[0xD8] = "o"; fold_map[0xF8] = "o"
+fold_map[0xDE] = "th"; fold_map[0xFE] = "th"
+fold_map[0xDF] = "ss"; fold_map[0xFF] = "y"; fold_map[0xDD] = "y"
+fold_range(0x100, 0x105, "a"); fold_range(0x106, 0x10D, "c")
+fold_range(0x10E, 0x111, "d"); fold_range(0x112, 0x11B, "e")
+fold_range(0x11C, 0x123, "g"); fold_range(0x124, 0x127, "h")
+fold_range(0x128, 0x131, "i"); fold_range(0x134, 0x137, "j")
+fold_range(0x139, 0x142, "l"); fold_range(0x143, 0x148, "n"); fold_range(0x14A, 0x151, "n")
+fold_range(0x154, 0x158, "r"); fold_range(0x15A, 0x161, "s")
+fold_range(0x162, 0x167, "t"); fold_range(0x168, 0x173, "u")
+fold_range(0x174, 0x175, "w"); fold_range(0x176, 0x177, "y")
+fold_range(0x179, 0x17E, "z")
+fold_map[0x132] = "ij"; fold_map[0x133] = "ij"
+fold_map[0x138] = "k"; fold_map[0x149] = "n"
+fold_map[0x152] = "oe"; fold_map[0x153] = "oe"
+fold_map[0x178] = "y"; fold_map[0x17F] = "s"
+
+local function fold_string(s)
+	s = tostring(s or "")
+	if not utf8.len(s) then
+		return s:lower()
+	end
+	local out = {}
+	for _, cp in utf8.codes(s) do
+		if cp >= 65 and cp <= 90 then
+			out[#out + 1] = string.char(cp + 32)
+		elseif fold_map[cp] then
+			out[#out + 1] = fold_map[cp]
+		else
+			out[#out + 1] = utf8.char(cp)
+		end
+	end
+	return table.concat(out)
+end
+
 -- Small string helpers scripts constantly reimplement.
 wox.util = {
 	trim = function(s)
@@ -343,16 +589,9 @@ wox.util = {
 		end
 		return s:sub(1, pos - 1) .. "…"
 	end,
-	-- Lowercase + fold common Latin-1 accents to ASCII, for search keys
-	-- ("salon" should find "salón"). Byte sequences for áéíóúüñ and ÁÉÍÓÚÜÑ.
-	fold = function(s)
-		return (tostring(s or ""):lower()
-			:gsub("\195\161", "a"):gsub("\195\169", "e"):gsub("\195\173", "i")
-			:gsub("\195\179", "o"):gsub("\195\186", "u"):gsub("\195\188", "u")
-			:gsub("\195\177", "n"):gsub("\195\129", "a"):gsub("\195\137", "e")
-			:gsub("\195\141", "i"):gsub("\195\147", "o"):gsub("\195\154", "u")
-			:gsub("\195\156", "u"):gsub("\195\145", "n"))
-	end,
+	-- Lowercase + fold Latin-1/Latin Extended-A accents to ASCII, for search
+	-- keys ("salon" finds "salón", "lodz" finds "Łódź", "strasse" finds "Straße").
+	fold = fold_string,
 	cap_first = function(s)
 		s = tostring(s or "")
 		if s == "" then
@@ -420,10 +659,234 @@ wox.util = {
 		return out
 	end,
 }
+-- Normalize a hotkey string: a leading `primary`/`mod`/`meta`/`command`/
+-- `super` token becomes cmd on macOS and ctrl elsewhere.
+wox.util.normalize_hotkey = function(h)
+	if type(h) ~= "string" or h == "" then return h end
+	local plat = wox.platform() or ""
+	local primary = (plat == "darwin" or plat == "macos") and "cmd" or "ctrl"
+	local parts = {}
+	for tok in (h .. "+"):gmatch("(.-)%+") do
+		local t = tok:match("^%s*(.-)%s*$") or tok
+		local low = t:lower()
+		if low == "primary" or low == "mod" or low == "meta" or low == "command" or low == "super" or low == "win" then
+			t = primary
+		elseif low == "option" then
+			t = "alt"
+		end
+		parts[#parts + 1] = t
+	end
+	return table.concat(parts, "+")
+end
+wox.util.hotkey = wox.util.normalize_hotkey
+
+-- Google favicons (PNG) for a host: trim, drop trailing dots, encode.
+wox.util.favicon_url = function(host, size)
+	local clean = wox.util.trim(tostring(host or "")):gsub("%.+$", "")
+	return "https://www.google.com/s2/favicons?domain="
+		.. wox.util.percent_encode(clean, false) .. "&sz=" .. tostring(size or 64)
+end
+
+local function fuzzy_field_score(token, text)
+	if text == token then return 100 end
+	local word_prefix = false
+	for w in text:gmatch("%S+") do
+		if w == token then return 80 end
+		if wox.util.starts_with(w, token) then word_prefix = true end
+	end
+	if wox.util.starts_with(text, token) then return 70 end
+	if word_prefix then return 60 end
+	if wox.util.contains(text, token) then return 40 end
+	local j = 1
+	for i = 1, #text do
+		if text:sub(i, i) == token:sub(j, j) then
+			j = j + 1
+			if j > #token then return 15 end
+		end
+	end
+	return 0
+end
+
+-- fuzzy_score(query, fields): multi-token AND scoring over candidate fields.
+-- query is a string or token array; fields are strings or {text=…, weight=…}.
+-- Both sides are folded, so accent/case differences do not matter. Returns
+-- 0 when any token matches no field. Tiers per token: exact 100, whole-word
+-- 80, prefix 70, word-prefix 60, substring 40, subsequence 15 (times weight).
+wox.util.fuzzy_score = function(query, fields)
+	local tokens
+	if type(query) == "table" then
+		tokens = {}
+		for _, t in ipairs(query) do
+			local f = fold_string(t)
+			if f ~= "" then tokens[#tokens + 1] = f end
+		end
+	else
+		tokens = {}
+		for t in fold_string(query):gmatch("%S+") do
+			tokens[#tokens + 1] = t
+		end
+	end
+	local norm = {}
+	for _, f in ipairs(fields or {}) do
+		if type(f) == "table" then
+			norm[#norm + 1] = { text = fold_string(f.text or ""), weight = f.weight or 1 }
+		else
+			norm[#norm + 1] = { text = fold_string(f), weight = 1 }
+		end
+	end
+	local total = 0
+	for _, token in ipairs(tokens) do
+		local best = 0
+		for _, f in ipairs(norm) do
+			local s = fuzzy_field_score(token, f.text) * f.weight
+			if s > best then best = s end
+		end
+		if best == 0 then return 0 end
+		total = total + best
+	end
+	return total
+end
+wox.util.fuzzy_match = function(query, fields)
+	return wox.util.fuzzy_score(query, fields) > 0
+end
+
+-- parse_ini(text, section?): sections map to key/value tables (keys before
+-- any section live under ""). Values have surrounding double quotes stripped.
+-- With a section argument, returns just that section's table ({} if absent).
+wox.util.parse_ini = function(text, section)
+	local out = {}
+	local cur = nil
+	local function ensure(name)
+		if not out[name] then out[name] = {} end
+		return out[name]
+	end
+	for line in tostring(text or ""):gmatch("[^\r\n]+") do
+		local t = wox.util.trim(line)
+		local first = t:sub(1, 1)
+		if t ~= "" and first ~= ";" and first ~= "#" then
+			local sec = t:match("^%[(.-)%]%s*$")
+			if sec then
+				cur = ensure(wox.util.trim(sec))
+			else
+				local k, v = t:match("^([^=]+)=(.*)$")
+				if k then
+					v = wox.util.trim(v)
+					if #v >= 2 and v:sub(1, 1) == '"' and v:sub(-1) == '"' then
+						v = v:sub(2, -2)
+					end
+					(cur or ensure(""))[wox.util.trim(k)] = v
+				end
+			end
+		end
+	end
+	if section ~= nil then
+		return out[section] or {}
+	end
+	if cur == nil and out[""] then
+		return out[""]
+	end
+	return out
+end
+
+-- Result/action/preview factories for the shapes every script rebuilds.
+wox.preview = {
+	markdown = function(title, fields, opts)
+		opts = opts or {}
+		local lines = { "# " .. tostring(title or ""), "" }
+		if opts.image then
+			lines[#lines + 1] = "![" .. tostring(opts.alt or "") .. "](" .. tostring(opts.image) .. ")"
+			lines[#lines + 1] = ""
+		end
+		if type(fields) == "table" then
+			if fields[1] ~= nil then
+				for _, f in ipairs(fields) do
+					local lab = f.label or f[1]
+					local val = f.value ~= nil and f.value or f[2]
+					if lab and val ~= nil and tostring(val) ~= "" then
+						lines[#lines + 1] = "- **" .. tostring(lab) .. ":** " .. tostring(val)
+					end
+				end
+			else
+				for k, v in pairs(fields) do
+					if v ~= nil and tostring(v) ~= "" then
+						lines[#lines + 1] = "- **" .. tostring(k) .. ":** " .. tostring(v)
+					end
+				end
+			end
+		end
+		if opts.body then
+			lines[#lines + 1] = ""
+			lines[#lines + 1] = tostring(opts.body)
+		end
+		return { type = "markdown", data = table.concat(lines, "\n") .. "\n" }
+	end,
+}
+wox.action = {
+	copy = function(text, opts)
+		opts = opts or {}
+		return {
+			name = opts.name or "Copy",
+			copy = tostring(text or ""),
+			toast = opts.toast,
+			hotkey = opts.hotkey and wox.util.normalize_hotkey(opts.hotkey) or nil,
+			default = opts.default,
+			icon = opts.icon,
+			data = opts.data,
+		}
+	end,
+	open = function(url, opts)
+		opts = opts or {}
+		return {
+			name = opts.name or "Open",
+			url = tostring(url or ""),
+			default = opts.default,
+			icon = opts.icon,
+			data = opts.data,
+		}
+	end,
+}
+wox.result = {
+	error = function(title, err, opts)
+		opts = opts or {}
+		local msg = tostring(err or "")
+		local actions = {}
+		if opts.actions then
+			for _, a in ipairs(opts.actions) do actions[#actions + 1] = a end
+		end
+		table.insert(actions, 1, wox.action.copy(msg, { name = "Copy Error", default = true }))
+		return {
+			title = tostring(title or "Error"),
+			subtitle = wox.util.truncate(msg, 140),
+			icon = opts.icon,
+			preview = { type = opts.preview_type or "text", data = msg },
+			actions = actions,
+			data = opts.data,
+		}
+	end,
+}
+
+-- defer(fn, delay_ms, data): run actions[fn] after delay_ms via a one-shot
+-- alarm, so on_query can return first and finish later (wox.update_result /
+-- wox.refresh_query from the deferred handler). Returns the alarm result.
+local defer_seq = 0
+wox.defer = function(fn, delay_ms, data)
+	defer_seq = defer_seq + 1
+	return wox.alarm.create({
+		name = "wox_deferred_" .. tostring(defer_seq) .. "_" .. tostring(wox.now()),
+		delay_ms = delay_ms or 0,
+		data = { __wox_deferred = tostring(fn), data = data or {} },
+	})
+end
+
 wox.exec = __host_exec
 wox.spawn = __host_spawn
 wox.now = __host_now
+-- True when a newer query for the same command has superseded this
+-- invocation (query hooks only). Poll after slow awaits to bail out early.
 wox.is_canceled = function()
+	if __host_is_canceled then
+		return __host_is_canceled() == true
+	end
 	return false
 end
 wox.env = function()
@@ -611,6 +1074,27 @@ local function attach_query(q)
 	if plain.refinements ~= nil then
 		plain.refinements = to_lua(plain.refinements)
 	end
+	if plain.context_data ~= nil then
+		plain.context_data = to_lua(plain.context_data)
+	end
+	-- Guarantee one query shape on every path (query, restore, actions):
+	-- args/search/refinements/context_data always present and consistent.
+	if type(plain.args) ~= "table" and type(plain.args) ~= "userdata" then
+		plain.args = {}
+	end
+	if type(plain.search) ~= "string" then
+		plain.search = table.concat(plain.args, " ")
+	end
+	plain.query_text = plain.query_text or plain.search
+	if type(plain.refinements) ~= "table" and type(plain.refinements) ~= "userdata" then
+		plain.refinements = {}
+	end
+	if plain.context_data == nil then
+		plain.context_data = {}
+	end
+	if plain.input == nil then
+		plain.input = plain.search
+	end
 	return setmetatable(plain, wox_query_mt)
 end
 
@@ -653,6 +1137,11 @@ __invoke = async_helper(function(target, args)
 	local call_args = {}
 	for i, v in ipairs(args or {}) do
 		call_args[i] = to_lua(v)
+	end
+	-- Action/tool contexts carry the originating query as ctx.query: give it
+	-- the same guaranteed shape (args/search/refinements + methods).
+	if type(call_args[1]) == "table" and type(call_args[1].query) == "table" then
+		call_args[1].query = attach_query(call_args[1].query)
 	end
 	return f(table.unpack(call_args))
 end)
