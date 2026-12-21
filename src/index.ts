@@ -92,8 +92,20 @@ class LuaScriptsPlugin implements Plugin {
    *  newer query cancels the previous token (wox.is_canceled()). */
   private queryTokens = new Map<string, { canceled: boolean }>();
   private querySeq = new Map<string, number>();
+  /** Last completed query results per script+command, replayed when a
+   *  debounced query is superseded mid-wait so the list does not blank
+   *  out between keystrokes. */
+  private lastQueryResults = new Map<string, unknown[]>();
   /** Lint warnings drained from result building, shown by `lua doctor`. */
   private lintWarnings: string[] = [];
+  /** Runtime trigger keywords currently registered with Wox for
+   *  `global = true` commands: keyword -> registration hash. Synced on
+   *  every rescan (see syncDynamicTriggers). */
+  private registeredTriggers = new Map<string, string>();
+  /** Keywords whose registration failed for the current hash (owned by
+   *  another plugin, invalid, host without the API): not retried until
+   *  the registry/desired set changes. */
+  private failedTriggers = new Map<string, string>();
 
   // -- settings / registry ----------------------------------------------------
 
@@ -122,6 +134,10 @@ class LuaScriptsPlugin implements Plugin {
       cacheDir: this.cacheDir,
       prev: this.registry.scannedAtMs > 0 ? this.registry : null,
     });
+    // Keep runtime trigger keywords for global commands in sync, so bare
+    // `<command> …` queries arrive directed (non-global) and keep their
+    // authored order instead of going through global scoring.
+    await this.syncDynamicTriggers(ctx, cfg);
     // Keep spec-declared alarms registered (no-op until initAlarms ran).
     syncDeclarativeAlarms(
       this.registry.commands.flatMap((m) =>
@@ -136,6 +152,102 @@ class LuaScriptsPlugin implements Plugin {
         })),
       ),
     );
+  }
+
+  /** Trigger keywords global commands want registered: command names and
+   *  aliases, lowercased and deduped (first command wins, mirroring
+   *  findGlobalCommand). Builtins, the meta `lua` trigger, hidden
+   *  commands and whitespace names are skipped — core rejects those
+   *  keywords anyway. Empty when global/dynamic triggers are disabled. */
+  private desiredDynamicTriggers(cfg: PluginSettings): Map<string, string> {
+    const desired = new Map<string, string>();
+    if (!cfg.enableGlobal || !cfg.dynamicTriggers) return desired;
+    for (const meta of this.registry.commands) {
+      // match_exact launchers stay out: registering them would make core
+      // surface them on partial prefixes (core knows nothing of the
+      // exact-only rule) and attach generated "<trigger> <builtin>"
+      // candidates. They dispatch on the exact first word via "*" as
+      // before; with a single result, ordering protection is moot.
+      if (!meta.global || !meta.hasOnQuery || meta.hidden || meta.match_exact) continue;
+      for (const word of [meta.name, ...meta.aliases]) {
+        const keyword = word.trim().toLowerCase();
+        if (
+          !keyword || keyword === "*" || keyword === "lua" ||
+          BUILTINS.includes(keyword) || /\s/.test(keyword)
+        ) {
+          continue;
+        }
+        if (!desired.has(keyword)) {
+          desired.set(keyword, `${meta.name}|${meta.description}`);
+        }
+      }
+    }
+    return desired;
+  }
+
+  /** Register/unregister runtime trigger keywords to match the desired
+   *  set (the websearch model: each engine/command is its own trigger).
+   *  Best-effort: older hosts without the API, and keywords owned by
+   *  another plugin, leave the command reachable via `lua <name>` and
+   *  the "*" global path; failures surface once in `lua doctor`. */
+  private async syncDynamicTriggers(ctx: unknown, cfg: PluginSettings): Promise<void> {
+    if (typeof this.api?.RegisterTriggerKeyword !== "function") return;
+    const desired = this.desiredDynamicTriggers(cfg);
+    // Core persists runtime registrations across restarts, so a fresh
+    // process starts with an empty in-memory map while core still holds
+    // keywords from previous runs (including ones no longer desired,
+    // e.g. match_exact commands excluded above). Compare against core's
+    // effective list: seed already-registered keywords, and unregister
+    // stale ones. Unregistering a keyword core only holds statically
+    // (user-configured triggers) is a no-op in core, so this is safe.
+    const effective = new Set<string>();
+    if (typeof this.api.GetTriggerKeywords === "function") {
+      try {
+        const r = await this.api.GetTriggerKeywords(ctx, {});
+        for (const k of (r?.TriggerKeywords ?? []) as string[]) {
+          const keyword = String(k).trim().toLowerCase();
+          if (keyword) effective.add(keyword);
+        }
+      } catch { /* fall back to the in-memory map only */ }
+    }
+    const stale = new Set<string>([...this.registeredTriggers.keys(), ...effective]);
+    for (const keyword of stale) {
+      if (desired.has(keyword) || keyword === "lua" || keyword === "*") continue;
+      try {
+        if (typeof this.api.UnregisterTriggerKeyword === "function") {
+          await this.api.UnregisterTriggerKeyword(ctx, { Keyword: keyword });
+        }
+      } catch { /* best-effort: dispatch falls back gracefully */ }
+      this.registeredTriggers.delete(keyword);
+      this.failedTriggers.delete(keyword);
+    }
+    for (const [keyword, hash] of desired) {
+      if (this.registeredTriggers.get(keyword) === hash) continue;
+      if (effective.has(keyword)) {
+        // Persisted from a previous run; core restored its options.
+        this.registeredTriggers.set(keyword, hash);
+        this.failedTriggers.delete(keyword);
+        continue;
+      }
+      if (this.failedTriggers.get(keyword) === hash) continue;
+      try {
+        const r = await this.api.RegisterTriggerKeyword(ctx, { Keyword: keyword });
+        if (r && r.Success === false) {
+          throw new Error("host refused registration (keyword owned by another plugin?)");
+        }
+        this.registeredTriggers.set(keyword, hash);
+        this.failedTriggers.delete(keyword);
+      } catch (e) {
+        this.failedTriggers.set(keyword, hash);
+        const msg =
+          `dynamic trigger '${keyword}' could not be registered ` +
+          `(${String(e)}); the command still works via 'lua ${keyword}' and global search`;
+        if (!this.lintWarnings.includes(msg)) this.lintWarnings.push(msg);
+        try {
+          await this.api.Log(ctx, "Warning", `luascripts: ${msg}`);
+        } catch { /* ignore */ }
+      }
+    }
   }
 
   private async ensureRegistry(ctx: unknown): Promise<PluginSettings> {
@@ -563,9 +675,10 @@ class LuaScriptsPlugin implements Plugin {
       const mySeq = this.querySeq.get(tokenKey) ?? 0;
       await new Promise((r) => setTimeout(r, meta.debounceMs));
       if (token.canceled || (this.querySeq.get(tokenKey) ?? 0) !== mySeq) {
-        // Superseded while debouncing: answer empty; the newer query wins.
+        // Superseded while debouncing: replay the last completed results
+        // (if any) instead of blanking the list; the newer query wins.
         this.endQueryToken(tokenKey, token);
-        return { Results: [] };
+        return { Results: this.lastQueryResults.get(tokenKey) ?? [] };
       }
     }
     const poolKey = meta.persist ? this.scriptPoolKey(script) : undefined;
@@ -579,6 +692,7 @@ class LuaScriptsPlugin implements Plugin {
       envJson,
       boostScore: 1_000_000,
       poolKey,
+      registeredTriggers: new Set(this.registeredTriggers.keys()),
     };
     try {
       const out = await this.callLua(
@@ -591,6 +705,7 @@ class LuaScriptsPlugin implements Plugin {
         token,
       );
       const response = buildResponse(this.resultDeps(), inv, out);
+      this.lastQueryResults.set(tokenKey, response.Results ?? []);
       this.drainLint();
       return response;
     } catch (e) {
@@ -1097,6 +1212,26 @@ class LuaScriptsPlugin implements Plugin {
         ? String(query.Selection?.Text ?? "")
         : String(query.Search ?? "");
 
+    // Runtime-registered trigger keyword for a global command: the query
+    // arrives directed (non-global) with Search already excluding the
+    // command word, so route by trigger instead of the first word. This
+    // is what preserves authored order under ignoreAutoScore. Unknown
+    // concrete triggers (e.g. user-defined plugin triggers) fall through
+    // to the generic split-first-word handling below.
+    if (!isGlobal && !isSelection) {
+      const triggerWord = trigger.toLowerCase();
+      if (triggerWord !== "lua" && !BUILTINS.includes(triggerWord)) {
+        const byTrigger = findGlobalCommand(this.registry, triggerWord);
+        if (byTrigger && byTrigger.meta.hasOnQuery) {
+          if (!cfg.enableGlobal) return { Results: [] };
+          return this.runCommand(
+            ctx, cfg, query, byTrigger.meta.name, textAll, textAll, trigger,
+            byTrigger.meta, byTrigger.script,
+          );
+        }
+      }
+    }
+
     if (isGlobal && !isSelection) {
       const [word, rest] = splitFirst(textAll);
       if (!word) return { Results: [] };
@@ -1109,7 +1244,10 @@ class LuaScriptsPlugin implements Plugin {
       // host-side on purpose — scripts should not need per-prefix aliases
       // just to become visible while their name is being typed.
       if (!rest) {
-        const completions = globalPrefixCompletions(this.builtinDeps(ctx), cfg, this.registry, word);
+        const completions = globalPrefixCompletions(
+          this.builtinDeps(ctx), cfg, this.registry, word,
+          new Set(this.registeredTriggers.keys()),
+        );
         if (completions.length) return { Results: completions };
       }
       return { Results: [] };
@@ -1122,6 +1260,13 @@ class LuaScriptsPlugin implements Plugin {
 
     const [word, rest] = splitFirst(textAll);
     if (word) {
+      // No static plugin Commands are declared anymore (they made core's
+      // indicator emit "<trigger> <builtin>" rows for every runtime
+      // trigger), so builtin precedence under the `lua` trigger is kept
+      // here: builtins shadow same-named scripts, as before.
+      if (trigger === "lua" && BUILTINS.includes(word)) {
+        return this.builtin(ctx, cfg, query, word, rest);
+      }
       const found = findCommand(this.registry, word);
       if (found && found.meta.hasOnQuery) {
         const triggerName = isGlobal ? "*" : trigger;
@@ -1162,6 +1307,7 @@ class LuaScriptsPlugin implements Plugin {
       envJson,
       boostScore: 0,
       poolKey,
+      registeredTriggers: new Set(this.registeredTriggers.keys()),
     };
     // restore_cache snapshot: rebuild the exact result from the spec stored
     // in Restore.Data — the script needs no on_restore for these results.

@@ -1,4 +1,4 @@
-.PHONY: help test build package clean install
+.PHONY: help test build package clean install install-local
 
 DIST_DIR := dist
 STAGING := dist-staging
@@ -11,6 +11,7 @@ help:
 	@echo "  make test     - Build and run the harness test"
 	@echo "  make build    - Build the Node bundle into $(DIST_DIR)"
 	@echo "  make package  - Build and package $(PACKAGE)"
+	@echo "  make install-local - Package, swap into ~/.wox plugins, restart Wox"
 	@echo "  make clean    - Clean build artifacts"
 
 install:
@@ -39,6 +40,13 @@ else
 	rm -f $(PACKAGE)
 	cd $(DIST_DIR) && zip -r ../$(PACKAGE) .
 	rm -rf $(DIST_DIR)
+endif
+
+install-local: package
+ifeq ($(OS),Windows_NT)
+	powershell -NoProfile -ExecutionPolicy Bypass -File install-local.ps1
+else
+	@echo "install-local is Windows-only; sideload $(PACKAGE) in Wox instead"
 endif
 
 test: build

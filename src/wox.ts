@@ -2,10 +2,11 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import * as zlib from "zlib";
-import { execSync, spawn, type ChildProcess } from "child_process";
+import { execSync, spawn, spawnSync, type ChildProcess } from "child_process";
 import { DatabaseSync } from "node:sqlite";
 import type { LuaEngine } from "wasmoon";
 import { toPlain, type HostContext } from "./vm";
+import { normalizeHotkey } from "./hotkey";
 
 /** Shared runtime state, wired up by index.ts at init. */
 export const runtime = {
@@ -25,6 +26,18 @@ export const runtime = {
     _ctx: any,
   ): Promise<unknown> => null,
 };
+
+let cachedPluginVersion: string | null = null;
+function pluginVersion(): string {
+  if (cachedPluginVersion !== null) return cachedPluginVersion;
+  cachedPluginVersion = "";
+  try {
+    const raw = fs.readFileSync(path.join(runtime.pluginDir, "plugin.json"), "utf-8");
+    const v = (JSON.parse(raw) as Record<string, unknown>).Version;
+    if (typeof v === "string") cachedPluginVersion = v;
+  } catch { /* unknown version */ }
+  return cachedPluginVersion;
+}
 
 type Obj = Record<string, unknown>;
 
@@ -389,6 +402,8 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
   reg("__host_is_canceled", () => host.cancelToken?.canceled === true);
   reg("__host_env", () => host.envJson ?? {});
   reg("__host_plugin_dir", () => runtime.pluginDir);
+  reg("__host_normalize_hotkey", (h: unknown) => normalizeHotkey(h, process.platform === "darwin"));
+  reg("__host_plugin_version", () => pluginVersion());
   reg("__host_platform", () => runtime.platform);
   reg("__host_source", (name: unknown) => {
     const key = String(name ?? "");
@@ -417,11 +432,24 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
       } else {
         const o = asObj(cmd);
         const file = str(o.cmd) || str(o.file);
-        const args = (o.args as unknown[] | undefined) ?? [];
-        stdout = execSync(
-          [file, ...args.map((a) => `"${String(a).replace(/"/g, '\\"')}"`)].join(" "),
-          { encoding: "utf-8", timeout, maxBuffer: 16 * 1024 * 1024 },
-        );
+        const args = ((o.args as unknown[] | undefined) ?? []).map(String);
+        // No shell: argv reaches the process verbatim, so arguments
+        // containing %, ", or unicode need no quoting gymnastics.
+        const r = spawnSync(file, args, { encoding: "utf-8", timeout, maxBuffer: 16 * 1024 * 1024 });
+        stdout = r.stdout ?? "";
+        stderr = r.stderr ?? "";
+        if (r.error) {
+          return {
+            success: false,
+            code: typeof r.status === "number" ? r.status : 1,
+            stdout,
+            stderr: stderr || r.error.message || String(r.error),
+          };
+        }
+        code = r.status ?? 1;
+        if (code !== 0) {
+          return { success: false, code, stdout, stderr };
+        }
       }
       void stderr;
       return { success: true, code, stdout, stderr };

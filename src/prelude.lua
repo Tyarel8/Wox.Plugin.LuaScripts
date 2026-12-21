@@ -402,6 +402,28 @@ wox.fs.stat_many = function(paths)
 	return out
 end
 
+-- Filtered listings: subdirectories / files of a folder. Returns nil
+-- when the listing itself fails, so callers keep their own handling.
+local function fs_filtered(p, want_dir)
+	local res = wox.fs.list_dir(p)
+	if not wox.util.is_table(res) or res.success == false or not wox.util.is_table(res.entries) then
+		return nil
+	end
+	local out = {}
+	for _, e in ipairs(res.entries) do
+		if wox.util.is_table(e) and (e.is_dir == true) == want_dir then
+			out[#out + 1] = e
+		end
+	end
+	return out
+end
+wox.fs.dirs = function(p)
+	return fs_filtered(p, true)
+end
+wox.fs.files = function(p)
+	return fs_filtered(p, false)
+end
+
 -- UI / clipboard / launch ----------------------------------------------------
 wox.copy = A(__host_copy)
 wox.open_url = A(__host_open_url)
@@ -659,26 +681,9 @@ wox.util = {
 		return out
 	end,
 }
--- Normalize a hotkey string: a leading `primary`/`mod`/`meta`/`command`/
--- `super` token becomes cmd on macOS and ctrl elsewhere.
-wox.util.normalize_hotkey = function(h)
-	if type(h) ~= "string" or h == "" then return h end
-	local plat = wox.platform() or ""
-	local primary = (plat == "darwin" or plat == "macos") and "cmd" or "ctrl"
-	local parts = {}
-	for tok in (h .. "+"):gmatch("(.-)%+") do
-		local t = tok:match("^%s*(.-)%s*$") or tok
-		local low = t:lower()
-		if low == "primary" or low == "mod" or low == "meta" or low == "command" or low == "super" or low == "win" then
-			t = primary
-		elseif low == "option" then
-			t = "alt"
-		end
-		parts[#parts + 1] = t
-	end
-	return table.concat(parts, "+")
-end
-wox.util.hotkey = wox.util.normalize_hotkey
+-- wox.util.normalize_hotkey is assigned from the host implementation
+-- (__host_normalize_hotkey) in the sync-helpers section below, so the
+-- Lua and host-side normalizers can never drift apart.
 
 -- Google favicons (PNG) for a host: trim, drop trailing dots, encode.
 wox.util.favicon_url = function(host, size)
@@ -844,6 +849,23 @@ wox.action = {
 			data = opts.data,
 		}
 	end,
+	-- Scope-to-self action: rewrites the query to this command
+	-- (`lua <command> …`, or the bare form when the command is
+	-- registered as its own trigger keyword), optionally carrying
+	-- filter args. prevent_hide defaults true (the list that follows
+	-- is the point); pass prevent_hide=false in opts to hide instead.
+	scope = function(args, opts)
+		opts = opts or {}
+		return {
+			name = opts.name or "Scope",
+			change_query = { args = args or {} },
+			default = opts.default,
+			prevent_hide = opts.prevent_hide ~= false,
+			icon = opts.icon,
+			hotkey = opts.hotkey and wox.util.normalize_hotkey(opts.hotkey) or nil,
+			data = opts.data,
+		}
+	end,
 }
 wox.result = {
 	error = function(title, err, opts)
@@ -878,9 +900,37 @@ wox.defer = function(fn, delay_ms, data)
 	})
 end
 
+-- memo(key, ttl_ms, fn): persist-backed TTL cache for persist=true
+-- specs. Returns the cached value while fresh; otherwise calls fn(),
+-- caches and returns its result. nil results are never cached (a
+-- failed scan retries on the next query instead of sticking).
+wox.memo = function(key, ttl_ms, fn)
+	if type(wox.persist) ~= "table" then
+		return fn()
+	end
+	local store = wox.persist.__wox_memo
+	if type(store) ~= "table" then
+		store = {}
+		wox.persist.__wox_memo = store
+	end
+	local now = wox.now()
+	local hit = store[key]
+	if hit and (now - (hit.at or 0)) < (tonumber(ttl_ms) or 0) then
+		return hit.value
+	end
+	local value = fn()
+	if value ~= nil then
+		store[key] = { at = now, value = value }
+	end
+	return value
+end
+
 wox.exec = __host_exec
 wox.spawn = __host_spawn
 wox.now = __host_now
+wox.util.normalize_hotkey = __host_normalize_hotkey
+wox.util.hotkey = wox.util.normalize_hotkey
+wox.version = __host_plugin_version
 -- True when a newer query for the same command has superseded this
 -- invocation (query hooks only). Poll after slow awaits to bail out early.
 wox.is_canceled = function()

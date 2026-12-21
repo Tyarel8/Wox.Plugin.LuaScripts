@@ -52,6 +52,29 @@ fs.writeFileSync(
 }`,
 );
 fs.writeFileSync(
+  path.join(scriptsDir, "trigtest.lua"),
+  `return {
+  name = "trigtest",
+  aliases = { "tt" },
+  description = "dynamic trigger probe",
+  global = true,
+  on_query = function(q)
+    return { { title = "trigprobe trig=" .. tostring(q.trigger_keyword) .. " search=" .. tostring(q.search) .. " args=" .. table.concat(q.args or {}, "|"), copy = "x" } }
+  end,
+}`,
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "failtest.lua"),
+  `return {
+  name = "failtest",
+  description = "trigger registration failure probe",
+  global = true,
+  on_query = function(q)
+    return { { title = "FailTitle", copy = "x" } }
+  end,
+}`,
+);
+fs.writeFileSync(
   path.join(scriptsDir, "persisttest.lua"),
   `return {
   name = "persisttest",
@@ -300,6 +323,45 @@ fs.writeFileSync(
 }`,
 );
 fs.writeFileSync(
+  path.join(scriptsDir, "memotest.lua"),
+  `return {
+  name = "memotest",
+  description = "memo probe",
+  persist = true,
+  on_query = function(q)
+    local n = wox.memo("counter", 60000, function()
+      wox.persist.memo_n = (wox.persist.memo_n or 0) + 1
+      return wox.persist.memo_n
+    end)
+    local m = wox.memo("short", 1, function()
+      wox.persist.memo_m = (wox.persist.memo_m or 0) + 1
+      return wox.persist.memo_m
+    end)
+    return { { title = "memo=" .. n .. "/" .. m, copy = "x" } }
+  end,
+}`,
+);
+fs.mkdirSync(path.join(scriptsDir, "probedir"), { recursive: true });
+fs.writeFileSync(
+  path.join(scriptsDir, "apitest.lua"),
+  `return {
+  name = "apitest",
+  description = "api probe",
+  on_query = function(q)
+    local dirs = wox.fs.dirs(".") or {}
+    local files = wox.fs.files(".") or {}
+    local has_dir, has_file = false, false
+    for _, e in ipairs(dirs) do if e.name == "probedir" then has_dir = true end end
+    for _, e in ipairs(files) do if e.name == "apitest.lua" then has_file = true end end
+    return { {
+      title = wox.util.normalize_hotkey("primary+c") .. "|" .. wox.version() .. "|" .. tostring(has_dir) .. "|" .. tostring(has_file),
+      copy = "x",
+      actions = { wox.action.scope({ "hello" }, { name = "Scope" }) },
+    } }
+  end,
+}`,
+);
+fs.writeFileSync(
   path.join(scriptsDir, "canceltest.lua"),
   `return {
   name = "canceltest",
@@ -330,6 +392,7 @@ fs.writeFileSync(
   `return {
   name = "scopetest",
   description = "structured change_query + restore_cache probe",
+  global = true,
   on_query = function(q)
     return {
       {
@@ -341,6 +404,24 @@ fs.writeFileSync(
         actions = {
           { name = "Scope", change_query = { args = { "hello" } }, default = true },
           { name = "Page", change_query = { text = "lua scopetest ", context_data = { page = 3 } }, hotkey = "primary+shift+p" },
+        },
+      },
+    }
+  end,
+}`,
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "scopeplain.lua"),
+  `return {
+  name = "scopeplain",
+  description = "non-global structured change_query probe",
+  on_query = function(q)
+    return {
+      {
+        title = "ScopePlainProbe",
+        copy = "x",
+        actions = {
+          { name = "Scope", change_query = { args = { "hello" } }, default = true },
         },
       },
     }
@@ -382,7 +463,7 @@ fs.writeFileSync(
 }`,
 );
 
-const calls = { toast: [], copy: [], log: [], changeQuery: [] };
+const calls = { toast: [], copy: [], log: [], changeQuery: [], triggerRegistered: [], triggerUnregistered: [] };
 const fakeApi = {
   Log: async (_ctx, level, msg) => { calls.log.push(`${level}: ${msg}`); },
   GetTranslation: async (_ctx, key) => key,
@@ -408,6 +489,24 @@ const fakeApi = {
   AcquireKeepAlive: async () => ({ Success: true, LeaseID: "lease-1" }),
   ReleaseKeepAlive: async () => ({ Success: true }),
   OnSettingChanged: async () => {},
+  // Simulates core-persisted runtime triggers from a previous plugin
+  // process: a stale keyword and a match_exact keyword that must be
+  // cleaned up by the first sync (neither is desired anymore).
+  _runtimeTriggers: new Set(["staleold", "exacttest"]),
+  GetTriggerKeywords: async function (_ctx, _option) {
+    return { TriggerKeywords: ["lua", "*", ...this._runtimeTriggers] };
+  },
+  RegisterTriggerKeyword: async function (_ctx, option) {
+    if (option.Keyword === "failtest") return { Success: false };
+    calls.triggerRegistered.push(option.Keyword);
+    this._runtimeTriggers.add(option.Keyword.toLowerCase());
+    return { Success: true };
+  },
+  UnregisterTriggerKeyword: async function (_ctx, option) {
+    calls.triggerUnregistered.push(option.Keyword);
+    this._runtimeTriggers.delete(option.Keyword.toLowerCase());
+    return { Success: true };
+  },
   RegisterPluginTool: async () => ({ Error: null }),
   RegisterResultAction: async () => ({ Success: true }),
   CreateWindow: async () => ({ Success: true, WindowID: "w1" }),
@@ -436,6 +535,18 @@ const initFn = plugin.init;
 const queryFn = plugin.query;
 await initFn(ctx, { API: fakeApi, PluginDirectory: pluginDir });
 
+// dynamic triggers: global commands (incl. match_exact and aliases) are
+// registered as runtime trigger keywords; non-global commands are not.
+assert.ok(calls.triggerRegistered.includes("exectest"), `exectest trigger registered: ${calls.triggerRegistered.join(",")}`);
+assert.ok(!calls.triggerRegistered.includes("exacttest"), "match_exact global not registered (exact-only semantics stay LuaScripts-side)");
+assert.ok(calls.triggerRegistered.includes("trigtest"), "trigtest trigger registered");
+assert.ok(calls.triggerRegistered.includes("tt"), "trigtest alias trigger registered");
+assert.ok(!calls.triggerRegistered.includes("persisttest"), "non-global command not registered");
+assert.ok(!calls.triggerRegistered.includes("failtest"), "refused trigger registration is not recorded as registered");
+assert.ok(!calls.triggerRegistered.includes("lua"), "meta trigger not registered");
+assert.ok(calls.triggerUnregistered.includes("staleold"), "stale persisted trigger unregistered on first sync");
+assert.ok(calls.triggerUnregistered.includes("exacttest"), "persisted match_exact trigger unregistered on first sync");
+
 // lua-triggered hi command
 let res = await queryFn(ctx, {
   Type: "input", TriggerKeyword: "lua", Command: "", Search: "hi Wox", RawQuery: "lua hi Wox",
@@ -457,15 +568,40 @@ res = await queryFn(ctx, {
 });
 assert.ok(res.Results.some((r) => r.Title === "Hello, Wox!"), "global hi result present");
 
-// global prefix completion: still-typing `exe` offers exectest; Enter completes into the scoped invocation
+// global prefix completion: exectest is registered as a trigger keyword, so
+// core's indicator plugin offers it while typing — LuaScripts must not also
+// emit its own completion row or the user sees the command twice.
 res = await queryFn(ctx, {
   Type: "input", TriggerKeyword: "", Command: "", Search: "exe", RawQuery: "exe",
 });
-const completion = res.Results.find((r) => r.Title === "exectest");
-assert.ok(completion, "global prefix completion present for exe");
+assert.ok(
+  !res.Results.some((r) => r.Title === "exectest"),
+  "registered trigger command gets no LuaScripts prefix completion (indicator offers it)",
+);
+// manifest invariants behind that behavior: no declared static Commands
+// (indicator would emit "<trigger> <builtin>" rows for every runtime
+// trigger), an explicit lua trigger hint carries the builtin tab
+// completions instead, and generated command hints are not disabled.
+{
+  const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf-8"));
+  assert.equal(manifest.Commands, undefined, "no static Commands declared in plugin.json");
+  const luaHintSuggestions = manifest.TriggerQueryHints?.lua?.Elements?.[0]?.Suggestions ?? [];
+  assert.ok(luaHintSuggestions.includes("list") && luaHintSuggestions.includes("run"), "lua trigger hint carries builtin suggestions");
+  assert.ok(
+    !(manifest.Features ?? []).some((f) => f.Name === "disableAutoCommandHint"),
+    "disableAutoCommandHint not set (it would suppress the lua hint)",
+  );
+}
+// failtest's registration was refused, so the LuaScripts completion remains
+// as the fallback: still-typing `fai` offers it; Enter completes scoped.
+res = await queryFn(ctx, {
+  Type: "input", TriggerKeyword: "", Command: "", Search: "fai", RawQuery: "fai",
+});
+const completion = res.Results.find((r) => r.Title === "failtest");
+assert.ok(completion, "unregistered global command keeps its prefix completion");
 const compAction = completion.Actions.find((a) => a.IsDefault) ?? completion.Actions[0];
 await compAction.Action(ctx, {});
-assert.equal(calls.changeQuery.at(-1)?.QueryText, "lua exectest ", "completion rewrites to the scoped lua invocation");
+assert.equal(calls.changeQuery.at(-1)?.QueryText, "lua failtest ", "completion rewrites to the scoped lua invocation");
 
 // too-short prefix and prefix-with-args: no completion, no dispatch
 res = await queryFn(ctx, {
@@ -597,15 +733,18 @@ assert.ok(!doctorText.includes("Script errors"), `doctor must not error on the l
 const libRow = res.Results.find((r) => r.Title === "testlib.lua");
 assert.ok(libRow?.SubTitle?.includes("library"), `doctor labels testlib.lua as library, got: ${libRow?.SubTitle}`);
 
-// additive score boost: authored differences survive (30 vs 10 stay 20 apart
-// above the 1,000,000 explicit-command boost; un-scored results land on it)
+// additive score boost + positional transform: authored score stays
+// primary (30 > 10), returned position breaks ties, un-scored results
+// get strictly descending scores by position (Low idx0, High idx1,
+// Plain idx2; authored+boost scaled by n+1=4, minus index)
 res = await queryFn(ctx, {
   Type: "input", TriggerKeyword: "lua", Command: "", Search: "scoretest", RawQuery: "lua scoretest",
 });
 const scoreOf = (title) => res.Results.find((r) => r.Title === title)?.Score;
-assert.equal(scoreOf("High"), 1000030, "authored score 30 boosted additively");
-assert.equal(scoreOf("Low"), 1000010, "authored score 10 boosted additively");
-assert.equal(scoreOf("Plain"), 1000000, "un-scored result lands on the boost floor");
+assert.equal(scoreOf("High"), 4000119, "authored score 30 primary, position tiebreak");
+assert.equal(scoreOf("Low"), 4000040, "authored score 10 primary, position tiebreak");
+assert.equal(scoreOf("Plain"), 3999998, "un-scored result ordered by position");
+assert.ok(scoreOf("High") > scoreOf("Low") && scoreOf("Low") > scoreOf("Plain"), "scores strictly ordered");
 
 // per-action data: merged over result data in both ContextData and ctx.data
 res = await queryFn(ctx, {
@@ -689,6 +828,40 @@ assert.equal(res.Results[0]?.Title, "fetch=true", `un-budgeted fast fetch succee
   assert.equal(r2.Results[0]?.Title, "debounced:two", "latest debounced query runs");
 }
 
+// wox.memo: long-TTL value stays cached across queries, 1ms-TTL value
+// recomputes on the next query
+{
+  const q = (s) => queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: s, RawQuery: "lua " + s,
+  });
+  const m1 = await q("memotest");
+  assert.equal(m1.Results[0]?.Title, "memo=1/1", `memo first compute, got ${m1.Results[0]?.Title}`);
+  await new Promise((r) => setTimeout(r, 20));
+  const m2 = await q("memotest");
+  assert.equal(m2.Results[0]?.Title, "memo=1/2", `memo long TTL cached, short TTL recomputed, got ${m2.Results[0]?.Title}`);
+}
+
+// prelude helpers: host normalize_hotkey, wox.version, wox.fs.dirs/files,
+// wox.action.scope (defaults: prevent_hide, lua prefix for non-global)
+{
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "apitest", RawQuery: "lua apitest",
+  });
+  const api_title = res.Results[0]?.Title ?? "";
+  const parts = api_title.split("|");
+  const want_hotkey = process.platform === "darwin" ? "cmd+c" : "ctrl+c";
+  const want_version = JSON.parse(fs.readFileSync(new URL("../plugin.json", import.meta.url), "utf-8")).Version;
+  assert.equal(parts[0], want_hotkey, `host normalize_hotkey, got ${api_title}`);
+  assert.equal(parts[1], want_version, `wox.version() matches plugin.json, got ${api_title}`);
+  assert.equal(parts[2], "true", `wox.fs.dirs finds probedir, got ${api_title}`);
+  assert.equal(parts[3], "true", `wox.fs.files finds apitest.lua, got ${api_title}`);
+  const api_action = res.Results[0]?.Actions?.find((a) => a.Name === "Scope");
+  assert.ok(api_action, "apitest scope action present");
+  assert.equal(api_action.PreventHideAfterAction, true, "wox.action.scope defaults prevent_hide");
+  await api_action.Action(ctx, {});
+  assert.equal(calls.changeQuery.at(-1)?.QueryText, "lua apitest hello", "wox.action.scope fills the lua form with args");
+}
+
 // cancellation: wox.is_canceled() flips when a newer query supersedes
 {
   const q = () => queryFn(ctx, {
@@ -702,8 +875,9 @@ assert.equal(res.Results[0]?.Title, "fetch=true", `un-budgeted fast fetch succee
   assert.equal(r2.Results[0]?.Title, "canceled=false fetch=true", `latest query is not canceled, got ${r2.Results[0]?.Title}`);
 }
 
-// structured change_query: host fills the lua prefix; context_data and
-// normalized hotkeys pass through; restore_cache rebuilds without on_restore
+// structured change_query: host fills the bare prefix for a registered
+// trigger command (lua prefix otherwise); context_data and normalized
+// hotkeys pass through; restore_cache rebuilds without on_restore
 {
   res = await queryFn(ctx, {
     Type: "input", TriggerKeyword: "lua", Command: "", Search: "scopetest", RawQuery: "lua scopetest",
@@ -713,7 +887,7 @@ assert.equal(res.Results[0]?.Title, "fetch=true", `un-budgeted fast fetch succee
   assert.ok(probe.Restore?.Data?.["__wox_restore_spec"], "restore_cache snapshot stored in Restore.Data");
   const scopeAction = probe.Actions.find((a) => a.Name === "Scope");
   await scopeAction.Action(ctx, {});
-  assert.equal(calls.changeQuery.at(-1)?.QueryText, "lua scopetest hello", "structured change_query fills the lua prefix");
+  assert.equal(calls.changeQuery.at(-1)?.QueryText, "scopetest hello", "structured change_query uses the bare form for a registered trigger command");
   const pageAction = probe.Actions.find((a) => a.Name === "Page");
   assert.equal(pageAction?.Hotkey, "ctrl+shift+p", "primary+ hotkey normalized to(ctrl on windows)");
   await pageAction.Action(ctx, {});
@@ -729,6 +903,19 @@ assert.equal(res.Results[0]?.Title, "fetch=true", `un-budgeted fast fetch succee
   assert.ok(restoredScope?.Actions?.some((a) => a.Name === "Scope"), "restored result keeps its actions");
 }
 
+// structured change_query for a non-global command keeps the lua prefix
+// (no trigger is registered for it, so the bare form would not dispatch)
+{
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "scopeplain", RawQuery: "lua scopeplain",
+  });
+  const plainProbe = res.Results.find((r) => r.Title === "ScopePlainProbe");
+  assert.ok(plainProbe, "scopeplain result present");
+  const plainAction = plainProbe.Actions.find((a) => a.Name === "Scope");
+  await plainAction.Action(ctx, {});
+  assert.equal(calls.changeQuery.at(-1)?.QueryText, "lua scopeplain hello", "non-global structured change_query fills the lua prefix");
+}
+
 // doctor lint: score floor + ICO url icon warnings from the scopetest query
 {
   res = await queryFn(ctx, {
@@ -738,6 +925,7 @@ assert.equal(res.Results[0]?.Title, "fetch=true", `un-budgeted fast fetch succee
   assert.ok(doctorLint.includes("Lint warnings"), `doctor shows lint section, got: ${doctorLint.slice(0, 400)}`);
   assert.ok(doctorLint.includes(".ico"), `doctor warns about ICO url icon, got: ${doctorLint.slice(0, 400)}`);
   assert.ok(doctorLint.includes("boost floor"), `doctor warns about score floor, got: ${doctorLint.slice(0, 400)}`);
+  assert.ok(doctorLint.includes("dynamic trigger 'failtest'"), `doctor warns about refused trigger registration, got: ${doctorLint.slice(0, 400)}`);
 }
 
 // legacy MRU migration: JSON-string table fields decode on restore only
@@ -778,6 +966,40 @@ assert.equal(res.Results[0]?.Title, "fetch=true", `un-budgeted fast fetch succee
     calls.toast.some((t) => t.Message === "filled=hi"),
     `deferred handler ran, toasts: ${calls.toast.map((t) => t.Message).join(" | ")} logs: ${calls.log.join(" | ")}`,
   );
+}
+
+// dynamic trigger dispatch: query arrives directed (TriggerKeyword set,
+// Search excludes the command word) and routes to the script by trigger
+{
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "trigtest", Command: "", Search: "hello world", RawQuery: "trigtest hello world",
+  });
+  assert.equal(
+    res.Results[0]?.Title,
+    "trigprobe trig=trigtest search=hello world args=hello|world",
+    `trigger dispatch routes by TriggerKeyword, got ${res.Results[0]?.Title}`,
+  );
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "tt", Command: "", Search: "x", RawQuery: "tt x",
+  });
+  assert.equal(
+    res.Results[0]?.Title,
+    "trigprobe trig=tt search=x args=x",
+    `alias trigger dispatch routes to same command, got ${res.Results[0]?.Title}`,
+  );
+}
+
+// dynamic trigger sync: deleting the script and reloading unregisters it
+{
+  fs.rmSync(path.join(scriptsDir, "trigtest.lua"));
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "reload", RawQuery: "lua reload",
+  });
+  const reloadAction = res.Results[0]?.Actions?.find((a) => a.Id === "reload_scripts") ?? res.Results[0]?.Actions?.[0];
+  assert.ok(reloadAction, "reload action present");
+  await reloadAction.Action(ctx, {});
+  assert.ok(calls.triggerUnregistered.includes("trigtest"), `trigtest unregistered on reload: ${calls.triggerUnregistered.join(",")}`);
+  assert.ok(calls.triggerUnregistered.includes("tt"), "alias trigger unregistered on reload");
 }
 
 slowServer.close();

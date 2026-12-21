@@ -5,6 +5,7 @@ import type { CommandMeta, DiscoveredScript, Registry } from "./discover";
 import { scriptDirOf, visibleInListing } from "./discover";
 import type { PluginSettings } from "./settings";
 import { runtime } from "./wox";
+import { normalizeHotkey as normalizeHotkeyImpl } from "./hotkey";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -21,6 +22,11 @@ export interface Invocation {
   boostScore: number;
   /** Engine-pool key for persist=true scripts, carried into action payloads. */
   poolKey?: string;
+  /** Lowercased trigger keywords currently registered with Wox for global
+   *  commands. Structured change_query specs targeting one of these use
+   *  the bare `<command> …` form (directed dispatch) instead of the
+   *  scoped `lua <command> …` form. */
+  registeredTriggers?: ReadonlySet<string>;
 }
 
 export interface ResultDeps {
@@ -48,41 +54,32 @@ function lint(msg: string): void {
   if (!lintWarnings.includes(msg)) lintWarnings.push(msg);
 }
 
-/**
- * Normalize a script hotkey string: `primary`/`mod`/`meta`/`command`/`super`
- * become the platform's main modifier (`cmd` on macOS, `ctrl` elsewhere).
- * Other tokens pass through unchanged.
- */
+// Hotkey normalization lives in ./hotkey (shared with the Lua-facing
+// host function in wox.ts so the two implementations cannot drift).
 export function normalizeHotkey(h: unknown): string | undefined {
-  if (typeof h !== "string" || !h) return undefined;
-  const darwin = runtime.platform === "darwin" || process.platform === "darwin";
-  const primary = darwin ? "cmd" : "ctrl";
-  return h
-    .split("+")
-    .map((tok) => {
-      const t = tok.trim();
-      const low = t.toLowerCase();
-      if (["primary", "mod", "meta", "command", "super", "win"].includes(low)) return primary;
-      if (low === "option") return "alt";
-      return t;
-    })
-    .join("+");
+  return normalizeHotkeyImpl(h, runtime.platform === "darwin" || process.platform === "darwin");
 }
 
 /**
  * Build the query text for a structured change_query spec:
- * `{ text = "…" }` verbatim, else `lua <command> <args>` where command
- * "self" (or omitted) means the calling command.
+ * `{ text = "…" }` verbatim, else `<command> <args>` where command
+ * "self" (or omitted) means the calling command. The bare form is used
+ * when the target command is registered as a runtime trigger keyword
+ * (or `bare = true`): it arrives directed, so no `lua` prefix is needed
+ * to stay inside this plugin. Otherwise the scoped `lua <command> …`
+ * form is used.
  */
 export function scopeQueryText(
   spec: Record<string, unknown>,
   currentCommand: string,
+  registeredTriggers?: ReadonlySet<string>,
 ): string {
   if (typeof spec.text === "string") return spec.text;
   const cmd = typeof spec.command === "string" && spec.command && spec.command !== "self"
     ? spec.command
     : currentCommand;
-  const prefix = cmd ? `lua ${cmd} ` : "";
+  const bare = spec.bare === true || (!!cmd && (registeredTriggers?.has(cmd.toLowerCase()) ?? false));
+  const prefix = cmd ? (bare ? `${cmd} ` : `lua ${cmd} `) : "";
   const args = Array.isArray(spec.args)
     ? (spec.args as unknown[]).map(String).join(" ")
     : typeof spec.args === "string"
@@ -318,7 +315,11 @@ function dataStringMap(v: unknown): Record<string, string> {
   return out;
 }
 
-function builtinFromActionSpec(spec: Record<string, unknown>, currentCommand = ""): Record<string, unknown> | undefined {
+function builtinFromActionSpec(
+  spec: Record<string, unknown>,
+  currentCommand = "",
+  registeredTriggers?: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
   const copy = joptStr(spec, "copy");
   if (copy !== undefined) {
     const b: Record<string, unknown> = { copy };
@@ -336,7 +337,7 @@ function builtinFromActionSpec(spec: Record<string, unknown>, currentCommand = "
   }
   if (spec.change_query && typeof spec.change_query === "object" && !Array.isArray(spec.change_query)) {
     const cq = spec.change_query as Record<string, unknown>;
-    const b: Record<string, unknown> = { change_query: scopeQueryText(cq, currentCommand) };
+    const b: Record<string, unknown> = { change_query: scopeQueryText(cq, currentCommand, registeredTriggers) };
     if (cq.refinements !== undefined) b.refinements = cq.refinements;
     if (cq.context_data !== undefined) b.context_data = cq.context_data;
     return b;
@@ -384,7 +385,7 @@ function buildAction(
     result: { title: resultTitle, subtitle: resultSubtitle, id: resultId },
     env: inv.envJson,
   };
-  const builtin = builtinFromActionSpec(spec, inv.command);
+  const builtin = builtinFromActionSpec(spec, inv.command, inv.registeredTriggers);
   if (builtin) payload.builtin = builtin;
   else if (!fnName) payload.builtin = { copy: resultTitle };
   if (fnName) payload.action = fnName;
@@ -655,6 +656,46 @@ function layoutFromSpec(v: unknown, baseDir?: string): Any | undefined {
   return layout;
 }
 
+/**
+ * Positional ordering guarantee: core sorts results by Score descending
+ * and breaks equal scores by title length (returned order carries no
+ * weight downstream). Scale authored scores by (n+1) and subtract the
+ * returned index, so authored ordering stays primary while returned
+ * order breaks every tie -- absent/equal scores become strictly
+ * descending by position. Returns null (leave scores untouched) when
+ * the multiplication could overflow safe-integer range.
+ */
+function positionalScores(values: number[]): number[] | null {
+  const n = values.length;
+  if (n <= 1) return null;
+  const mult = n + 1;
+  let maxAbs = 0;
+  for (const v of values) maxAbs = Math.max(maxAbs, Math.abs(v));
+  if (maxAbs * mult > 1e15) return null;
+  return values.map((v, i) => v * mult - i);
+}
+
+function applyPositionalScores(results: Any[]): void {
+  const transformed = positionalScores(results.map((r) => (typeof r.Score === "number" ? r.Score : 0)));
+  if (transformed) results.forEach((r, i) => { r.Score = transformed[i]; });
+
+  const groupOrder: string[] = [];
+  const groupValues = new Map<string, number>();
+  for (const r of results) {
+    if (typeof r.Group === "string" && r.Group && !groupValues.has(r.Group)) {
+      groupOrder.push(r.Group);
+      groupValues.set(r.Group, typeof r.GroupScore === "number" ? r.GroupScore : 0);
+    }
+  }
+  const groupTransformed = positionalScores(groupOrder.map((g) => groupValues.get(g) ?? 0));
+  if (groupTransformed) {
+    const byGroup = new Map(groupOrder.map((g, i) => [g, groupTransformed[i]]));
+    for (const r of results) {
+      if (typeof r.Group === "string" && byGroup.has(r.Group)) r.GroupScore = byGroup.get(r.Group);
+    }
+  }
+}
+
 export function buildResponse(
   deps: ResultDeps,
   inv: Invocation,
@@ -696,6 +737,7 @@ export function buildResponse(
       }
     });
   }
+  applyPositionalScores(results);
   const response: Any = { Results: results };
   const refinements = refinementsFromSpec(refinementsSpec, inv.scriptDir);
   if (refinements.length) response.Refinements = refinements;
@@ -886,9 +928,11 @@ function commandResult(
 // used to work around this with per-prefix aliases. Instead the host offers
 // matching global commands as completion rows here: no script code runs, so
 // there is no per-keystroke script cost, and Enter completes the typed word
-// into the scoped invocation (`swi…` -> `lua switchrs `), matching the
-// `lua` listing's Run command: scoped queries query only this plugin and
-// keep authored scores/previews, while bare global scores are clamped.
+// into the scoped invocation (`swi…` -> `lua switchrs `). Commands already
+// registered as runtime trigger keywords are skipped here: core's indicator
+// plugin offers those itself while typing, and emitting ours too would
+// duplicate the entry. This row is the fallback for commands whose
+// registration failed or dynamic triggers are disabled.
 
 /** Minimum typed prefix length for global completions (1-char prefixes are noise). */
 export const GLOBAL_PREFIX_MIN_LENGTH = 2;
@@ -939,6 +983,10 @@ export function globalPrefixCompletions(
   cfg: PluginSettings,
   registry: Registry,
   word: string,
+  /** Lowercased trigger keywords successfully registered with Wox for
+   *  global commands. Those are offered by core's indicator plugin while
+   *  typing, so our own completion for them would duplicate the entry. */
+  registeredKeywords?: ReadonlySet<string>,
 ): Any[] {
   const needle = word.trim().toLowerCase();
   if (needle.length < GLOBAL_PREFIX_MIN_LENGTH) return [];
@@ -947,6 +995,9 @@ export function globalPrefixCompletions(
   for (const meta of registry.commands) {
     if (!meta.global || meta.hidden || meta.match_exact || !meta.hasOnQuery) continue;
     const words = [meta.name, ...meta.aliases];
+    if (registeredKeywords && words.some((w) => registeredKeywords.has(w.toLowerCase()))) {
+      continue;
+    }
     // Proper prefix only: an exact name/alias match is dispatched to
     // on_query by the caller, never completed.
     if (!words.some((w) => {
@@ -1096,7 +1147,7 @@ return {
   aliases = { "github" },      -- optional extra words
   description = "Search GitHub",
   icon = "🐙",                 -- emoji, or { type = "url", data = "…" }
-  global = true,               -- also callable without the \`lua\` prefix;
+  global = true,               -- also callable without the \`lua\` prefix (registered as its own trigger keyword);
                                -- completed automatically while typed (≥2 chars)
   match_exact = true,          -- only surface when the full name is typed
   persist = true,              -- optional: pooled engine; wox.persist survives calls
@@ -1146,7 +1197,9 @@ Result fields: \`title\` (required), \`subtitle\`, \`icon\`, \`id\`, \`score\`,
 \`restore_cache = true\` (snapshot this result so restore rebuilds it verbatim — no on_restore needed).
 Scores are relative within a command's results: for an explicitly invoked
 command the plugin adds a 1,000,000 boost on top of the authored score, so
-authored differences (e.g. 30 vs 10) keep their order.
+authored differences (e.g. 30 vs 10) keep their order. Equal or absent
+scores are made strictly descending by returned position, so the order
+you return is the order shown (no title-length tiebreak surprises).
 \`on_query\` may also return
 \`{ results = {…}, refinements = {…}, layout = {…}, plugin_preview = {…} }\`.
 
@@ -1169,7 +1222,7 @@ the same (\`wox.script_dir()\`).
   returns are always raw-response + body), \`wox.http.fetch_cached{url, ttl_ms, stale_if_error, retry_after_ms, retries, force, json}\`
   (TTL cache + stale fallback in one call), \`wox.download.start{…}\`
   (with \`on_progress\` hook), \`wox.archive.open/read_next/close\`
-- Files: \`wox.fs.list_dir/stat/read_file/write_file/read_text/exists/is_dir/exists_any/stat_many/open_folder/…\` (relative paths
+- Files: \`wox.fs.list_dir/dirs/files/stat/read_file/write_file/read_text/exists/is_dir/exists_any/stat_many/open_folder/…\` (relative paths
   resolve against the script folder), \`wox.data.read/write/delete/list/copy_to\`,
   \`wox.cache.read/write/delete\`, \`wox.cache.read_json/write_json\`,
   \`wox.cache.get_or_fetch(key, ttl_ms, fn)\` (fresh -> fn -> stale)
@@ -1181,13 +1234,15 @@ the same (\`wox.script_dir()\`).
   \`wox.util.parse_ini(text, section?)\`, \`wox.util.normalize_hotkey\`, \`wox.util.favicon_url(host)\`,
   \`q:refinement(id)\`, \`q.search\`/\`q.args\`/\`q.context_data\` (always present)
 - Factories: \`wox.preview.markdown(title, fields, opts)\`,
-  \`wox.action.copy(text, opts)\` / \`wox.action.open(url, opts)\`,
+  \`wox.action.copy(text, opts)\` / \`wox.action.open(url, opts)\` /
+  \`wox.action.scope(args, opts)\` (rewrite the query to this command),
   \`wox.result.error(title, err, opts)\`
 - Time/misc: \`wox.alarm.create/clear/get/list/clear_all\`,
   \`wox.defer(fn, delay_ms, data)\` (run actions[fn] later; pair with \`wox.update_result\`),
   \`wox.is_canceled()\` (true when a newer query superseded this one),
   \`wox.audio.play/effect/control/state\`, \`wox.keep_alive_acquire/release\`,
-  \`wox.now()\`, \`wox.env()\`, \`wox.log(level, msg)\`
+  \`wox.now()\`, \`wox.memo(key, ttl_ms, fn)\` (persist TTL cache; nil results
+  are never cached), \`wox.version()\`, \`wox.env()\`, \`wox.log(level, msg)\`
 - Lua stdlib: full 5.4 (string patterns, table, math, utf8, coroutine,
   os.time/date). \`os.execute\` routes through \`wox.exec\`; \`io\`/\`debug\` are
   removed — use \`wox.fs\` instead.
@@ -1275,6 +1330,7 @@ export function doctorResults(
     `- Plugin directory: \`${pluginDir}\``,
     `- Scripts folder setting: \`${cfg.scriptsDir || "(not set)"}\``,
     `- Global commands enabled: ${cfg.enableGlobal}`,
+    `- Dynamic triggers (global commands registered as trigger keywords): ${cfg.dynamicTriggers}`,
     `- Scripts loaded: ${registry.scripts.length} (${registry.commands.length} commands, ${libraryCount} libraries, ${registry.errors.length} errors)`,
     "",
     registry.errors.length

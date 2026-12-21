@@ -5,12 +5,12 @@
     "*"
   ],
   "TriggerDebounceMs": {
-    "lua": 300
+    "lua": 100
   },
   "Name": "i18n:plugin_name",
   "Description": "i18n:plugin_description",
   "Author": "Tyarel8",
-  "Version": "1.7.0",
+  "Version": "1.8.0",
   "MinWoxVersion": "2.5.2",
   "Runtime": "nodejs",
   "Entry": "index.js",
@@ -39,87 +39,17 @@
       "Params": {}
     }
   ],
-  "Commands": [
-    {
-      "Command": "list",
-      "Aliases": [
-        "ls"
-      ],
-      "Description": "i18n:command_list_description",
-      "DebounceMs": 0,
-      "QueryHint": {
-        "Elements": [
-          {
-            "Id": "filter",
-            "Kind": "argument",
-            "Placeholder": "i18n:command_list_placeholder"
-          }
-        ]
-      }
-    },
-    {
-      "Command": "help",
-      "Description": "i18n:command_help_description",
-      "DebounceMs": 0
-    },
-    {
-      "Command": "new",
-      "Description": "i18n:command_new_description",
-      "DebounceMs": 0,
-      "QueryHint": {
-        "Elements": [
-          {
-            "Id": "name",
-            "Kind": "argument",
-            "Placeholder": "i18n:command_new_placeholder"
-          }
-        ]
-      }
-    },
-    {
-      "Command": "edit",
-      "Description": "i18n:command_edit_description",
-      "DebounceMs": 0,
-      "QueryHint": {
-        "Elements": [
-          {
-            "Id": "script",
-            "Kind": "argument",
-            "Placeholder": "i18n:command_edit_placeholder"
-          }
-        ]
-      }
-    },
-    {
-      "Command": "run",
-      "Description": "i18n:command_run_description",
-      "DebounceMs": 300,
-      "QueryHint": {
-        "Elements": [
-          {
-            "Id": "code",
-            "Kind": "argument",
-            "Placeholder": "i18n:command_run_placeholder"
-          }
-        ]
-      }
-    },
-    {
-      "Command": "reload",
-      "Description": "i18n:command_reload_description",
-      "DebounceMs": 0
-    },
-    {
-      "Command": "doctor",
-      "Description": "i18n:command_doctor_description",
-      "DebounceMs": 0
-    },
-    {
-      "Command": "open",
-      "Description": "i18n:command_open_description",
-      "DebounceMs": 0
+  "TriggerQueryHints": {
+    "lua": {
+      "Elements": [
+        {
+          "Id": "command-suggestion",
+          "Kind": "argument",
+          "Suggestions": ["list", "help", "new", "edit", "run", "reload", "doctor", "open"]
+        }
+      ]
     }
-  ],
+  },
   "SettingDefinitions": [
     {
       "Type": "dirPath",
@@ -141,6 +71,15 @@
         "Key": "enableGlobal",
         "Label": "i18n:setting_enable_global_label",
         "Tooltip": "i18n:setting_enable_global_tooltip",
+        "DefaultValue": "true"
+      }
+    },
+    {
+      "Type": "checkbox",
+      "Value": {
+        "Key": "dynamicTriggers",
+        "Label": "i18n:setting_dynamic_triggers_label",
+        "Tooltip": "i18n:setting_dynamic_triggers_tooltip",
         "DefaultValue": "true"
       }
     },
@@ -221,6 +160,8 @@
       "setting_scripts_dir_tooltip": "Folder containing your .lua command scripts. Pick an existing folder — every *.lua file in it becomes a Wox command. Scripts here win over same-named scripts stored in Wox. Leave empty to manage scripts entirely from within Wox (`lua new`).",
       "setting_enable_global_label": "Enable global commands",
       "setting_enable_global_tooltip": "Scripts marked `global = true` also trigger without the `lua` prefix (e.g. typing `gh rust` anywhere in Wox).",
+      "setting_dynamic_triggers_label": "Register global commands as trigger keywords",
+      "setting_dynamic_triggers_tooltip": "Register each global command name (and aliases) as a real Wox trigger keyword at runtime, so bare `<command> …` queries are directed to that command instead of global search. This preserves authored result order (no per-result usage boost). A name already owned by another plugin simply fails to register and keeps working via the `lua` prefix and the global path.",
       "setting_max_results_label": "Max Results",
       "setting_max_results_tooltip": "Upper bound on results shown by the `lua` listing (1-500)",
       "setting_max_exec_ms_label": "Max Script Time (ms)",
