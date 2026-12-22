@@ -57,6 +57,7 @@ fs.writeFileSync(
   name = "trigtest",
   aliases = { "tt" },
   description = "dynamic trigger probe",
+  icon = "🧪",
   global = true,
   on_query = function(q)
     return { { title = "trigprobe trig=" .. tostring(q.trigger_keyword) .. " search=" .. tostring(q.search) .. " args=" .. table.concat(q.args or {}, "|"), copy = "x" } }
@@ -463,7 +464,7 @@ fs.writeFileSync(
 }`,
 );
 
-const calls = { toast: [], copy: [], log: [], changeQuery: [], triggerRegistered: [], triggerUnregistered: [] };
+const calls = { toast: [], copy: [], log: [], changeQuery: [], triggerRegistered: [], triggerUnregistered: [], triggerOptions: [] };
 const fakeApi = {
   Log: async (_ctx, level, msg) => { calls.log.push(`${level}: ${msg}`); },
   GetTranslation: async (_ctx, key) => key,
@@ -499,6 +500,7 @@ const fakeApi = {
   RegisterTriggerKeyword: async function (_ctx, option) {
     if (option.Keyword === "failtest") return { Success: false };
     calls.triggerRegistered.push(option.Keyword);
+    calls.triggerOptions.push(option);
     this._runtimeTriggers.add(option.Keyword.toLowerCase());
     return { Success: true };
   },
@@ -544,6 +546,12 @@ assert.ok(calls.triggerRegistered.includes("tt"), "trigtest alias trigger regist
 assert.ok(!calls.triggerRegistered.includes("persisttest"), "non-global command not registered");
 assert.ok(!calls.triggerRegistered.includes("failtest"), "refused trigger registration is not recorded as registered");
 assert.ok(!calls.triggerRegistered.includes("lua"), "meta trigger not registered");
+{
+  const trigOpt = calls.triggerOptions.find((o) => o.Keyword === "trigtest");
+  assert.equal(trigOpt?.Description, "dynamic trigger probe", "trigger registration carries the description subtitle");
+  assert.equal(trigOpt?.Icon?.ImageType, "emoji", "trigger registration carries the command icon");
+  assert.equal(trigOpt?.Icon?.ImageData, "🧪", "trigger registration icon is the command's own icon");
+}
 assert.ok(calls.triggerUnregistered.includes("staleold"), "stale persisted trigger unregistered on first sync");
 assert.ok(calls.triggerUnregistered.includes("exacttest"), "persisted match_exact trigger unregistered on first sync");
 

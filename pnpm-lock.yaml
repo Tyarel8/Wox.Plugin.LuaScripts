@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@wox-launcher/wox-plugin':
-        specifier: 0.0.155
-        version: 0.0.155
+        specifier: 0.0.164
+        version: 0.0.164
       wasmoon:
         specifier: ^1.16.0
         version: 1.16.0
@@ -37,8 +37,8 @@ packages:
     resolution: {integrity: sha512-hLLY3cTTbbTWDp2s358gihg7ALksYsd+CmwEC1vweK78kL4M30VZg5Uwqw9y0LwZmF0Awtbt/7ZQI54gWja9Ug==}
     hasBin: true
 
-  '@wox-launcher/wox-plugin@0.0.155':
-    resolution: {integrity: sha512-5e1qfeHja32ZrPmaJ/vFTO322e9slvCpyE6bEylpf8CuSRvmMypw4ayikgUeg7dWgw92oCkNTcS0p4m6CtOkjw==}
+  '@wox-launcher/wox-plugin@0.0.164':
+    resolution: {integrity: sha512-YOpSvpgphJGw1IhJUs6m14XhheJZOjyKvOPfqINL3wcGPPcM3UKhN2FAx/zeEjWfXAnTcsHSYr1nu2u5sUgxQA==}
 
   typescript@5.9.3:
     resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
@@ -62,7 +62,7 @@ snapshots:
 
   '@vercel/ncc@0.45.1': {}
 
-  '@wox-launcher/wox-plugin@0.0.155': {}
+  '@wox-launcher/wox-plugin@0.0.164': {}
 
   typescript@5.9.3: {}
 

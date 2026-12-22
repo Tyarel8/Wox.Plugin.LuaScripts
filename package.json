@@ -6,7 +6,7 @@
   "license": "MIT",
   "main": "index.js",
   "dependencies": {
-    "@wox-launcher/wox-plugin": "0.0.155",
+    "@wox-launcher/wox-plugin": "0.0.164",
     "wasmoon": "^1.16.0"
   },
   "devDependencies": {

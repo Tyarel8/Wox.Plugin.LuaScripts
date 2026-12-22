@@ -24,6 +24,7 @@ import {
   errorResult,
   globalPrefixCompletions,
   helpResults,
+  imageFromSpec,
   newScriptResult,
   openFolderNative,
   scopeQueryText,
@@ -178,7 +179,10 @@ class LuaScriptsPlugin implements Plugin {
           continue;
         }
         if (!desired.has(keyword)) {
-          desired.set(keyword, `${meta.name}|${meta.description}`);
+          const icon = meta.icon as { type?: unknown; data?: unknown } | string | null;
+          const iconKey = typeof icon === "string" ? icon
+            : icon && typeof icon === "object" ? `${String(icon.type ?? "")}:${String(icon.data ?? "")}` : "";
+          desired.set(keyword, `${meta.name}|${meta.description}|${iconKey}`);
         }
       }
     }
@@ -223,22 +227,32 @@ class LuaScriptsPlugin implements Plugin {
     }
     for (const [keyword, hash] of desired) {
       if (this.registeredTriggers.get(keyword) === hash) continue;
-      if (effective.has(keyword)) {
-        // Persisted from a previous run; core restored its options.
-        this.registeredTriggers.set(keyword, hash);
-        this.failedTriggers.delete(keyword);
-        continue;
-      }
       if (this.failedTriggers.get(keyword) === hash) continue;
+      let unregistered = false;
       try {
-        const r = await this.api.RegisterTriggerKeyword(ctx, { Keyword: keyword });
+        // Persisted from a previous run: replace the stored registration
+        // so current Description/Icon options take effect (core restores
+        // options as-is, so skipping would keep stale metadata forever).
+        if (effective.has(keyword) && typeof this.api.UnregisterTriggerKeyword === "function") {
+          await this.api.UnregisterTriggerKeyword(ctx, { Keyword: keyword });
+          unregistered = true;
+        }
+        const found = findGlobalCommand(this.registry, keyword);
+        const icon = found ? imageFromSpec(found.meta.icon, scriptDirOf(found.script, this.dataDir)) : undefined;
+        const r = await this.api.RegisterTriggerKeyword(ctx, {
+          Keyword: keyword,
+          Description: found?.meta.description || undefined,
+          Icon: icon,
+        });
         if (r && r.Success === false) {
           throw new Error("host refused registration (keyword owned by another plugin?)");
         }
         this.registeredTriggers.set(keyword, hash);
         this.failedTriggers.delete(keyword);
       } catch (e) {
-        this.failedTriggers.set(keyword, hash);
+        // If we already unregistered the persisted copy, allow the retry
+        // on the next sync instead of suppressing it via failedTriggers.
+        if (!unregistered) this.failedTriggers.set(keyword, hash);
         const msg =
           `dynamic trigger '${keyword}' could not be registered ` +
           `(${String(e)}); the command still works via 'lua ${keyword}' and global search`;
