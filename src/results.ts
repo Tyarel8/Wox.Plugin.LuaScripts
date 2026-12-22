@@ -1577,7 +1577,7 @@ spec fields / actions run for their command): \`on_enter_query\`,
 \`on_unload()\`, \`on_drag_out({result_id, files, status})\` (after a result
 drag finishes; routed to the owning command when the id parses),
 \`on_mru_restore(req)\` (deprecated host path; \`on_restore\` stays primary),
-\`on_get_dynamic_setting(key)\` (return a form field spec), \`on_submit\`.
+\`on_get_dynamic_setting(key)\` (return a form field spec).
 
 Scripts are reloaded automatically when files change (and with \`lua reload\`).
 Mutating \`wox.*\` calls are disabled while a script loads, so top-level code

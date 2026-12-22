@@ -477,6 +477,14 @@ fs.writeFileSync(
       local has = st ~= nil and st.found and st.body ~= nil and st.body:find("ok", 1, true) ~= nil
       return { { title = "streamstate=" .. tostring(st and st.status and st.status.state) .. " hasbody=" .. b(has), copy = "x" } }
     end
+    if q.args[1] == "startbig" then
+      local hs = wox.http.start({ id = "stream-big", url = "http://127.0.0.1:${testPort}/fast", max_response_bytes = 1, on_event = "on_http_event" })
+      return { { title = "big=" .. tostring(hs.success), copy = "x" } }
+    end
+    if q.args[1] == "startcancel" then
+      local hs = wox.http.start({ id = "stream-cancel", url = "http://127.0.0.1:${testPort}/fast", on_event = "on_http_event" })
+      return { { title = "cancelstart=" .. tostring(hs.success), copy = "x" } }
+    end
     if q.args[1] == "localdata" then
       local w = wox.data.write({ path = "local.txt", text = "local-ok" })
       local r = wox.data.read("local.txt")
@@ -555,6 +563,8 @@ fs.writeFileSync(
   on_ai_event = function(ev) wox.toast("ai=" .. tostring(ev.status) .. ":" .. tostring(ev.data)) end,
   on_http_event = function(ev)
     if ev.type == "completed" then wox.toast("httpdone=" .. tostring(ev.id) .. ":" .. tostring(ev.bytes_received)) end
+    if ev.type == "failed" or ev.type == "canceled" then wox.toast("httpterm=" .. tostring(ev.id) .. ":" .. tostring(ev.type) .. ":" .. tostring(ev.err_code)) end
+    if ev.id == "stream-cancel" and ev.type == "chunk" then return false end
     if ev.type == "chunk" then return true end
   end,
   actions = {
@@ -586,7 +596,6 @@ fs.writeFileSync(
 function on_leave_query(ev) wox.toast("left") end
 function on_deep_link(args) wox.toast("deeplink=" .. tostring(args and args.foo)) end
 function on_unload(ev) wox.toast("unloaded") end
-function on_submit(ev) wox.toast("submit=" .. tostring(ev.values and ev.values.a)) end
 return {
   name = "lifetest",
   description = "lifecycle probe",
@@ -659,7 +668,6 @@ const fakeApi = {
   OnLeavePluginQuery: async (_ctx, cb) => { lifeCbs.leave = cb; },
   OnDeepLink: async (_ctx, cb) => { lifeCbs.deep = cb; },
   OnUnload: async (_ctx, cb) => { lifeCbs.unload = cb; },
-  OnSubmit: async (_ctx, cb) => { lifeCbs.submit = cb; },
   OnDragOut: async (_ctx, o) => { lifeCbs.drag = o.Callback; },
   OnMRURestore: async (_ctx, cb) => { lifeCbs.mru = cb; },
   OnGetDynamicSetting: async (_ctx, cb) => { lifeCbs.dyn = cb; },
@@ -1248,6 +1256,36 @@ assert.equal(res.Results[0]?.Title, "fetch=true", `un-budgeted fast fetch succee
   });
   assert.equal(res.Results[0]?.Title, "streamstate=completed hasbody=1", `http status retains body, got ${res.Results[0]?.Title}`);
 
+  // streaming terminal states: response_too_large fails (does not stick in
+  // "streaming"), and a chunk hook returning false cancels with an event
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "features startbig", RawQuery: "lua features startbig",
+  });
+  assert.equal(res.Results[0]?.Title, "big=true", "startbig accepted");
+  await new Promise((r) => setTimeout(r, 700));
+  assert.ok(
+    calls.toast.some((t) => t.Message === "httpterm=stream-big:failed:response_too_large"),
+    `too-large terminal event fired: ${calls.toast.map((t) => t.Message).join(" | ")}`,
+  );
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "features status stream-big", RawQuery: "lua features status stream-big",
+  });
+  assert.equal(res.Results[0]?.Title, "streamstate=failed hasbody=0", `too-large job ends failed, got ${res.Results[0]?.Title}`);
+
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "features startcancel", RawQuery: "lua features startcancel",
+  });
+  assert.equal(res.Results[0]?.Title, "cancelstart=true", "startcancel accepted");
+  await new Promise((r) => setTimeout(r, 700));
+  assert.ok(
+    calls.toast.some((t) => t.Message === "httpterm=stream-cancel:canceled:canceled"),
+    `chunk-cancel terminal event fired: ${calls.toast.map((t) => t.Message).join(" | ")}`,
+  );
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "features status stream-cancel", RawQuery: "lua features status stream-cancel",
+  });
+  assert.equal(res.Results[0]?.Title, "streamstate=canceled hasbody=0", `chunk-cancelled job ends canceled, got ${res.Results[0]?.Title}`);
+
   // data files: local fallback when host methods vanish
   const savedRead = fakeApi.ReadDataFile;
   const savedWrite = fakeApi.WriteDataFile;
@@ -1301,19 +1339,17 @@ assert.equal(res.Results[0]?.Title, "fetch=true", `un-budgeted fast fetch succee
 
 // lifecycle callbacks: enter/leave/deep-link/submit/drag-out/mru/dynamic/unload
 {
-  for (const name of ["enter", "leave", "deep", "unload", "submit", "drag", "mru", "dyn"]) {
+  for (const name of ["enter", "leave", "deep", "unload", "drag", "mru", "dyn"]) {
     assert.equal(typeof lifeCbs[name], "function", `lifecycle callback registered: ${name}`);
   }
   await lifeCbs.enter(ctx);
   await lifeCbs.leave(ctx);
   await lifeCbs.deep(ctx, { foo: "bar" });
-  await lifeCbs.submit(ctx, { Values: { a: "1" }, ResultId: "r", ContextData: {} });
   await lifeCbs.drag(ctx, { ResultId: "lua:lifetest:lifetest:0", Files: ["C:/x.txt"], Status: "success" });
   const toasts = calls.toast.map((t) => t.Message);
   assert.ok(toasts.includes("entered"), "on_enter_query fired");
   assert.ok(toasts.includes("left"), "on_leave_query fired");
   assert.ok(toasts.includes("deeplink=bar"), "on_deep_link fired with args");
-  assert.ok(toasts.includes("submit=1"), "on_submit fired with values");
   assert.ok(toasts.includes("dragout=success:C:/x.txt"), "on_drag_out routed to owning command");
 
   const mruRes = await lifeCbs.mru(ctx, {

@@ -732,9 +732,9 @@ class LuaScriptsPlugin implements Plugin {
       );
       if (dummy) updatable.Actions = dummy.Actions;
     }
-    await this.api.UpdateResult(host.ctx, updatable);
+    const accepted = await this.api.UpdateResult(host.ctx, updatable);
     this.drainLint();
-    return true;
+    return accepted !== false;
   }
 
   private builtinDeps(ctx: unknown): BuiltinDeps {
@@ -1389,13 +1389,6 @@ class LuaScriptsPlugin implements Plugin {
     await reg("OnUnload", async (c: unknown) => {
       await this.broadcastHook(c, "on_unload", [{}]);
       if (this.tickTimer) clearInterval(this.tickTimer);
-    });
-    await reg("OnSubmit", async (c: unknown, actx: Any) => {
-      await this.broadcastHook(c, "on_submit", [{
-        values: actx?.Values ?? {},
-        result_id: String(actx?.ResultId ?? ""),
-        context_data: actx?.ContextData ?? {},
-      }]);
     });
     // OnDragOut takes an option object with the callback (SDK shape).
     try {

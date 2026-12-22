@@ -159,7 +159,7 @@ const KNOWN_SPEC_KEYS = new Set([
   "on_result_action", "on_window_event", "on_preview_event", "on_toast_action",
   "on_download_progress", "on_audio_event", "on_enter_query", "on_leave_query",
   "on_deep_link", "on_unload", "on_drag_out", "on_widget_snapshot", "on_widget_action",
-  "on_mru_restore", "on_get_dynamic_setting", "on_submit", "on_ai_event", "on_http_event",
+  "on_mru_restore", "on_get_dynamic_setting", "on_ai_event", "on_http_event",
   "on_speech_event",
 ]);
 

@@ -166,7 +166,6 @@ export const GLOBAL_HOOKS = [
   "on_widget_action",
   "on_mru_restore",
   "on_get_dynamic_setting",
-  "on_submit",
   "on_ai_event",
   "on_http_event",
   "on_speech_event",

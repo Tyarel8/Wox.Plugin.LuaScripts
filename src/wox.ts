@@ -372,6 +372,20 @@ function httpStatusJson(j: HttpStreamJob): Obj {
   };
 }
 
+/** Bound retained terminal jobs (bodies included) so a long-lived plugin
+ *  process does not accumulate them forever. Running jobs are kept. */
+function pruneHttpJobs(): void {
+  const MAX_TERMINAL = 32;
+  const terminal: string[] = [];
+  for (const [jobId, j] of httpJobs) {
+    if (j.state === "completed" || j.state === "failed" || j.state === "canceled") terminal.push(jobId);
+  }
+  while (terminal.length > MAX_TERMINAL) {
+    const oldest = terminal.shift()!;
+    httpJobs.delete(oldest);
+  }
+}
+
 async function fireHttpEvent(j: HttpStreamJob, ev: Obj): Promise<boolean> {
   if (!j.hook) return true;
   try {
@@ -952,6 +966,7 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
     if (existing && (existing.state === "pending" || existing.state === "streaming")) {
       return ok({ id, already_running: true, status: httpStatusJson(existing) });
     }
+    pruneHttpJobs();
     const maxBytes = num(o.max_response_bytes) ?? 16 * 1024 * 1024;
     const job: HttpStreamJob = {
       id, state: "pending", statusCode: 0, finalUrl: "", bytesReceived: 0,
@@ -989,7 +1004,17 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
           final_url: res.url, bytes_received: 0, content_length: job.contentLength,
           err_code: "", err_msg: "",
         });
-        if (!proceed) { job.controller?.abort(); return; }
+        if (!proceed) {
+          job.controller?.abort();
+          job.state = "canceled";
+          job.errCode = "canceled";
+          await fireHttpEvent(job, {
+            id, type: "canceled", status_code: job.statusCode, final_url: job.finalUrl,
+            bytes_received: 0, content_length: job.contentLength,
+            err_code: "canceled", err_msg: "",
+          });
+          return;
+        }
         const reader = res.body?.getReader();
         if (!reader) throw new Error("no response body");
         for (;;) {
@@ -1001,6 +1026,12 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
             job.errCode = "response_too_large";
             job.errMsg = `response exceeded max_response_bytes (${maxBytes})`;
             job.controller?.abort();
+            job.state = "failed";
+            await fireHttpEvent(job, {
+              id, type: "failed", status_code: job.statusCode, final_url: job.finalUrl,
+              bytes_received: job.bytesReceived, content_length: job.contentLength,
+              err_code: job.errCode, err_msg: job.errMsg,
+            });
             return;
           }
           if (job.storedBytes < maxBytes) {
@@ -1014,7 +1045,17 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
             bytes_received: job.bytesReceived, content_length: job.contentLength,
             err_code: "", err_msg: "",
           });
-          if (!cont) { job.controller?.abort(); return; }
+          if (!cont) {
+            job.controller?.abort();
+            job.state = "canceled";
+            job.errCode = "canceled";
+            await fireHttpEvent(job, {
+              id, type: "canceled", status_code: job.statusCode, final_url: job.finalUrl,
+              bytes_received: job.bytesReceived, content_length: job.contentLength,
+              err_code: "canceled", err_msg: "",
+            });
+            return;
+          }
         }
         job.state = "completed";
         await fireHttpEvent(job, {
