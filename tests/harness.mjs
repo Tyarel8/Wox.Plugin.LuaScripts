@@ -356,6 +356,7 @@ fs.writeFileSync(
     for _, e in ipairs(files) do if e.name == "apitest.lua" then has_file = true end end
     return { {
       title = wox.util.normalize_hotkey("primary+c") .. "|" .. wox.version() .. "|" .. tostring(has_dir) .. "|" .. tostring(has_file),
+      preview = { type = "text", data = "probe preview", default_hidden = true },
       copy = "x",
       actions = { wox.action.scope({ "hello" }, { name = "Scope" }) },
     } }
@@ -863,6 +864,8 @@ assert.equal(res.Results[0]?.Title, "fetch=true", `un-budgeted fast fetch succee
   assert.equal(parts[1], want_version, `wox.version() matches plugin.json, got ${api_title}`);
   assert.equal(parts[2], "true", `wox.fs.dirs finds probedir, got ${api_title}`);
   assert.equal(parts[3], "true", `wox.fs.files finds apitest.lua, got ${api_title}`);
+  assert.equal(res.Layout?.ResultPreviewWidthRatio, undefined, "no plugin-wide preview width default");
+  assert.equal(res.Results[0]?.Preview?.DefaultHidden, true, "preview default_hidden forwarded");
   const api_action = res.Results[0]?.Actions?.find((a) => a.Name === "Scope");
   assert.ok(api_action, "apitest scope action present");
   assert.equal(api_action.PreventHideAfterAction, true, "wox.action.scope defaults prevent_hide");

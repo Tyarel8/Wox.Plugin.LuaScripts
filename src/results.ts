@@ -202,6 +202,7 @@ export function previewFromSpec(v: unknown, baseDir?: string): Any | undefined {
   if (o.properties && typeof o.properties === "object") {
     preview.PreviewProperties = o.properties;
   }
+  if (jbool(o, "default_hidden")) preview.DefaultHidden = true;
   if (o.overlay !== undefined) {
     const img = imageFromSpec(o.overlay, baseDir);
     if (img) preview.PreviewOverlayData = JSON.stringify(img);
@@ -1192,7 +1193,8 @@ return {
 
 Result fields: \`title\` (required), \`subtitle\`, \`icon\`, \`id\`, \`score\`,
 \`group\`, \`tails = { "text", { image = …, tooltip = … } }\`,
-\`preview = { type = "text|markdown|image|url|file|woxview", data = … }\`,
+\`preview = { type = "text|markdown|image|url|file|woxview", data = … }\`
+(\`default_hidden = true\` starts the preview pane hidden; Ctrl/Cmd+P toggles it),
 \`identity_key\`, \`dynamic\`, \`exclude_from_homepage\`,
 \`restore_cache = true\` (snapshot this result so restore rebuilds it verbatim — no on_restore needed).
 Scores are relative within a command's results: for an explicitly invoked
