@@ -18,7 +18,8 @@ export interface DiscoveredScript {
 
 /** Hook names a spec can give its own wall-clock budget (see budgets). */
 export type BudgetHook =
-  | "query" | "action" | "tick" | "alarm" | "restore" | "tool" | "result_action";
+  | "query" | "action" | "tick" | "alarm" | "restore" | "tool" | "result_action"
+  | "widget" | "lifecycle";
 
 export interface CommandMeta {
   name: string;
@@ -39,6 +40,13 @@ export interface CommandMeta {
   hasOnTool: boolean;
   hasOnRestore: boolean;
   hasOnTick: boolean;
+  /** Every `on_*` spec field holding a function (lifecycle/widget routing). */
+  hookNames: string[];
+  /** Spec-declared widgets (`widgets = {{id=…, template=…}}`), PascalCase
+   *  declarations ready for host-shaped use. Routing for core widget
+   *  instances goes through the generic plugin.json widget slots plus the
+   *  instance's `script` setting (see index.ts getWidgetSnapshots). */
+  widgetDecls: Array<Record<string, unknown>>;
   actionNames: string[];
   /** Spec `debounce_ms`: wait this long before running on_query; a newer
    *  query for the same command cancels the waiting one. 0 = no debounce. */
@@ -127,7 +135,7 @@ function clampBudgetMs(v: unknown): number {
   return typeof v === "number" && v > 0 ? Math.max(50, Math.min(Math.floor(v), 300_000)) : 0;
 }
 
-const BUDGET_HOOKS: BudgetHook[] = ["query", "action", "tick", "alarm", "restore", "tool", "result_action"];
+const BUDGET_HOOKS: BudgetHook[] = ["query", "action", "tick", "alarm", "restore", "tool", "result_action", "widget", "lifecycle"];
 
 function parseBudgets(spec: Record<string, unknown>): Partial<Record<BudgetHook, number>> {
   const out: Partial<Record<BudgetHook, number>> = {};
@@ -147,10 +155,49 @@ function parseBudgets(spec: Record<string, unknown>): Partial<Record<BudgetHook,
 const KNOWN_SPEC_KEYS = new Set([
   "name", "aliases", "description", "icon", "global", "hidden", "match_exact", "exact",
   "persist", "timeout_ms", "budget_ms", "max_exec_ms", "budgets", "debounce_ms", "debounce",
-  "alarms", "library", "actions", "on_query", "on_tool", "on_restore", "on_tick", "on_alarm",
+  "alarms", "library", "actions", "widgets", "on_query", "on_tool", "on_restore", "on_tick", "on_alarm",
   "on_result_action", "on_window_event", "on_preview_event", "on_toast_action",
-  "on_download_progress", "on_audio_event",
+  "on_download_progress", "on_audio_event", "on_enter_query", "on_leave_query",
+  "on_deep_link", "on_unload", "on_drag_out", "on_widget_snapshot", "on_widget_action",
+  "on_mru_restore", "on_get_dynamic_setting", "on_submit", "on_ai_event", "on_http_event",
+  "on_speech_event",
 ]);
+
+const WIDGET_TEMPLATES = new Set(["stats", "gauges", "charts", "list", "status", "timer", "media"]);
+
+/** Parse spec.widgets (`{{id=…, name=…, template="stats", …}}`) into
+ *  PascalCase widget declarations. Entries without a usable id/template
+ *  are dropped (linted via the warnings list at parse time by caller). */
+function parseWidgetDecls(spec: Record<string, unknown>): Array<Record<string, unknown>> {
+  const raw = spec.widgets;
+  if (!Array.isArray(raw)) return [];
+  const out: Array<Record<string, unknown>> = [];
+  for (const e of raw) {
+    if (!e || typeof e !== "object" || Array.isArray(e)) continue;
+    const o = e as Record<string, unknown>;
+    const id = typeof o.id === "string" ? o.id : typeof o.Id === "string" ? o.Id : "";
+    const template = typeof o.template === "string" ? o.template : typeof o.Template === "string" ? o.Template : "";
+    if (!id || !WIDGET_TEMPLATES.has(template)) continue;
+    const decl: Record<string, unknown> = {
+      Id: id,
+      Name: typeof o.name === "string" && o.name ? o.name : id,
+      Template: template,
+    };
+    if (typeof o.description === "string") decl.Description = o.description;
+    if (typeof o.title === "string") decl.Title = o.title;
+    if (typeof o.icon === "string") decl.Icon = o.icon;
+    if (typeof o.title_icon === "string") decl.TitleIcon = o.title_icon;
+    if (o.hide_shortcut_badges === true) decl.HideShortcutBadges = true;
+    if (typeof o.refresh_interval_seconds === "number" && o.refresh_interval_seconds >= 10) {
+      decl.RefreshIntervalSeconds = Math.floor(o.refresh_interval_seconds);
+    }
+    if (Array.isArray(o.supported_os)) decl.SupportedOS = o.supported_os;
+    if (Array.isArray(o.setting_definitions)) decl.SettingDefinitions = o.setting_definitions;
+    if (Array.isArray(o.preview_metrics)) decl.PreviewMetrics = o.preview_metrics;
+    out.push(decl);
+  }
+  return out;
+}
 
 function parseDebounceMs(spec: Record<string, unknown>): number {
   const v = spec.debounce_ms ?? spec.debounce;
@@ -222,6 +269,8 @@ function parseMeta(spec: Record<string, unknown>, script: DiscoveredScript): Com
     hasOnTool: isFn(spec.on_tool),
     hasOnRestore: isFn(spec.on_restore),
     hasOnTick: isFn(spec.on_tick),
+    hookNames: Object.keys(spec).filter((k) => k.startsWith("on_") && isFn(spec[k])),
+    widgetDecls: parseWidgetDecls(spec),
     actionNames,
     debounceMs: parseDebounceMs(spec),
     declarativeAlarms: parseDeclarativeAlarms(spec),

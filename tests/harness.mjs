@@ -465,7 +465,142 @@ fs.writeFileSync(
 }`,
 );
 
-const calls = { toast: [], copy: [], log: [], changeQuery: [], triggerRegistered: [], triggerUnregistered: [], triggerOptions: [] };
+fs.writeFileSync(
+  path.join(scriptsDir, "features.lua"),
+  `return {
+  name = "features",
+  description = "new host APIs probe (tools/data/screenshot/speech/clipboard/ai/http/push/update)",
+  on_query = function(q)
+    local function b(x) return x and "1" or "0" end
+    if q.args[1] == "status" then
+      local st = wox.http.status(q.args[2] or "stream1")
+      local has = st ~= nil and st.found and st.body ~= nil and st.body:find("ok", 1, true) ~= nil
+      return { { title = "streamstate=" .. tostring(st and st.status and st.status.state) .. " hasbody=" .. b(has), copy = "x" } }
+    end
+    if q.args[1] == "localdata" then
+      local w = wox.data.write({ path = "local.txt", text = "local-ok" })
+      local r = wox.data.read("local.txt")
+      local e = wox.data.ensure({ path = "missing.txt" })
+      local ok = w.success and r.found and r.data == "local-ok" and r.sync_status == "local_only" and e.found == false
+      return { { title = "localdata=" .. b(ok), copy = "x" } }
+    end
+    local tl = wox.tools.list()
+    local tools_ok = tl.success and tl.tools and tl.tools[1] and tl.tools[1].plugin_id == "p1" and tl.tools[1].tool.name == "echo"
+    local ti = wox.tools.invoke("p1", "echo", { text = "hi" })
+    local invoke_ok = ti.success and ti.output and ti.output.echo == "hi"
+    local tu = wox.tools.unregister("echo")
+    local dr = wox.data.read("host.txt")
+    local data_ok = dr.success and dr.found and dr.data == "host-data" and dr.sync_status == "synced"
+    local dw = wox.data.write({ path = "host2.txt", text = "abc" })
+    local write_ok = dw.success and dw.sync_status == "synced"
+    local de = wox.data.ensure({ path = "host.txt" })
+    local ensure_ok = de.found and de.sync_status == "synced"
+    local ss = wox.screenshot({ auto_confirm = true })
+    local shot_ok = ss.success and ss.path == "C:/tmp/shot.png"
+    local sv = wox.speech.voices()
+    local voices_ok = sv.success and sv.voices and sv.voices[1] and sv.voices[1].id == "v1"
+    local sp = wox.speech.speak({ text = "hello", on_event = "on_speech_event" })
+    local speak_ok = sp.success and sp.task_id == "t1"
+    local stp = wox.speech.stop("t1")
+    local stop_ok = stp.success and stp.stopped
+    local rev = wox.clipboard.revision()
+    local rev_ok = rev.success and rev.revision == "r1"
+    local cu = wox.clipboard.copy_if_unchanged({ expected_revision = "r1", text = "x" })
+    local cu_ok = cu.written and cu.status == "written"
+    local nt = wox.notify("hello notify")
+    local notify_ok = nt.success
+    local am = wox.attention_mark_read("k1")
+    local am_ok = am.success
+    local pi = wox.plugin_info("p1")
+    local pi_ok = pi.installed and pi.name == "Plugin1"
+    local op = wox.os_permission.status("microphone")
+    local op_ok = op.status == "granted"
+    local opr = wox.os_permission.request({ permission = "microphone", reason = "test" })
+    local opr_ok = opr.status == "granted"
+    local rm = wox.remove_result("r-old")
+    local rm_ok = rm.success
+    local gu = wox.get_updatable_result("r1")
+    local gu_ok = gu.found and gu.result and gu.result.title == "UpTitle"
+    local ua = wox.result_action.unregister("some-action")
+    local ua_ok = ua.success
+    local qc = wox.register_query_commands({ { command = "featcmd", description = "Feat", aliases = { "fc" } } })
+    local qc_ok = qc.success
+    local ai = wox.ai.chat_stream({ model = { provider = "openai", name = "gpt-x" }, conversations = { { role = "user", text = "hi" } }, on_chunk = "on_ai_event" })
+    local ai_ok = ai.success and ai.chunks == 2
+    local hs = wox.http.start({ id = "stream1", url = "http://127.0.0.1:${testPort}/fast", on_event = "on_http_event" })
+    local http_ok = hs.success and hs.id == "stream1"
+    local hc = wox.http.cancel("nope-id")
+    local cancel_ok = hc.success and hc.canceled == false
+    wox.update_result({ id = "r1", title = "NewTitle", icon = "🔥", drag = "C:/a.txt", payloads = { { type = "text", text = "pay1" } } })
+    local pr = wox.push_results({ { title = "Pushed1", drag = { "C:/x.mp4" }, payloads = { wox.payload.file("C:/x.mp4") } } })
+    local push_ok = pr.success and pr.pushed
+    local parts = { tools_ok, invoke_ok, tu.success, data_ok, write_ok, ensure_ok, shot_ok, voices_ok, speak_ok, stop_ok, rev_ok, cu_ok, notify_ok, am_ok, pi_ok, op_ok, opr_ok, rm_ok, gu_ok, ua_ok, qc_ok, ai_ok, http_ok, cancel_ok, push_ok }
+    local flags = {}
+    for _, v in ipairs(parts) do flags[#flags + 1] = b(v) end
+    return {
+      {
+        title = "flags=" .. table.concat(flags, "/"),
+        drag = { files = { "C:/drag.txt" }, prevent_hide_after_drag = true },
+        payloads = { wox.payload.text("hello"), { type = "url", url = "https://example.com" }, wox.payload.file("C:/f.txt") },
+        tails = { { text = "hot", text_category = "danger", id = "tail-hot", tooltip = "tip" } },
+        actions = {
+          { name = "Main", copy = "x", default = true },
+          { name = "Tool", copy = "y", show_in_toolbar = true },
+          { name = "Formy", action = "save", show_in_toolbar = true, form = { { key = "t", label = "T" } } },
+        },
+      },
+    }
+  end,
+  on_speech_event = function(ev) wox.toast("speech=" .. tostring(ev.type) .. ":" .. tostring(ev.task_id)) end,
+  on_ai_event = function(ev) wox.toast("ai=" .. tostring(ev.status) .. ":" .. tostring(ev.data)) end,
+  on_http_event = function(ev)
+    if ev.type == "completed" then wox.toast("httpdone=" .. tostring(ev.id) .. ":" .. tostring(ev.bytes_received)) end
+    if ev.type == "chunk" then return true end
+  end,
+  actions = {
+    save = function(ctx) wox.toast("saved=" .. tostring(ctx.form and ctx.form.t)) end,
+  },
+}`,
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "widgettest.lua"),
+  `return {
+  name = "widgettest",
+  description = "widget probe",
+  widgets = { { id = "clock1", name = "Clock", template = "status" } },
+  on_query = function(q)
+    return { { title = "WidgetProbe", copy = "x" } }
+  end,
+  on_widget_snapshot = function(req)
+    return { title = "W:" .. tostring(req.widget_id), updated_at_ms = 1234, status = { title = "OK:" .. tostring(req.settings and req.settings.script) }, actions = { { id = "act1", title = "Act" } } }
+  end,
+  on_widget_action = function(req)
+    wox.toast("wact=" .. tostring(req.action_id) .. ":" .. tostring(req.instance_id))
+    return true
+  end,
+}`,
+);
+fs.writeFileSync(
+  path.join(scriptsDir, "lifetest.lua"),
+  `function on_enter_query(ev) wox.toast("entered") end
+function on_leave_query(ev) wox.toast("left") end
+function on_deep_link(args) wox.toast("deeplink=" .. tostring(args and args.foo)) end
+function on_unload(ev) wox.toast("unloaded") end
+function on_submit(ev) wox.toast("submit=" .. tostring(ev.values and ev.values.a)) end
+return {
+  name = "lifetest",
+  description = "lifecycle probe",
+  on_query = function(q)
+    return { { title = "LifeProbe", copy = "x" } }
+  end,
+  on_drag_out = function(ev) wox.toast("dragout=" .. tostring(ev.status) .. ":" .. tostring(ev.files and ev.files[1])) end,
+  on_mru_restore = function(req) return { title = "MRU:" .. tostring(req.title) } end,
+  on_get_dynamic_setting = function(key) return { type = "textbox", key = key, label = "Dyn " .. key, default = "dv" } end,
+}`,
+);
+
+const calls = { toast: [], copy: [], log: [], changeQuery: [], triggerRegistered: [], triggerUnregistered: [], triggerOptions: [], pushResults: [], updated: [], notify: [], markRead: [], removed: [], unregTool: [], unregAction: [], queryCmds: [] };
+const lifeCbs = {};
 const fakeApi = {
   Log: async (_ctx, level, msg) => { calls.log.push(`${level}: ${msg}`); },
   GetTranslation: async (_ctx, key) => key,
@@ -485,7 +620,49 @@ const fakeApi = {
   ShowApp: async () => {},
   IsVisible: async () => true,
   RefreshQuery: async () => {},
-  UpdateResult: async () => {},
+  UpdateResult: async (_ctx, r) => { calls.updated.push(r); },
+  PushResults: async (_ctx, q, results) => { calls.pushResults.push({ q, results }); return true; },
+  ListPluginTools: async () => ({ Tools: [{ PluginId: "p1", PluginName: "Plugin1", Tool: { Name: "echo", Description: "Echo", InputSchema: {}, OutputSchema: {}, Annotations: {} } }] }),
+  InvokePluginTool: async (_ctx, o) => ({ Output: { echo: o.Arguments.text } }),
+  UnregisterPluginTool: async (_ctx, o) => { calls.unregTool.push(o); return {}; },
+  UnregisterResultAction: async (_ctx, o) => { calls.unregAction.push(o); return { Success: true }; },
+  RegisterQueryCommands: async (_ctx, cmds) => { calls.queryCmds.push(cmds); },
+  GetDataFolder: async () => ({ Success: true, Path: path.join(tmpRoot, "data") }),
+  ReadDataFile: async (_ctx, o) => (o.Path === "host.txt"
+    ? { Success: true, Found: true, Data: "host-data", Path: o.Path, Size: 9, SyncStatus: "synced" }
+    : { Success: true, Found: false, Path: o.Path }),
+  WriteDataFile: async (_ctx, o) => ({ Success: true, Path: o.Path, Size: String(o.Data ?? "").length, SyncStatus: "synced" }),
+  DeleteDataFile: async () => ({ Success: true }),
+  ListDataFiles: async () => ({ Success: true, RootPath: "r", Files: [{ Path: "host.txt", Size: 9, ModTimeUnix: 5, SyncStatus: "synced" }] }),
+  EnsureDataFile: async (_ctx, o) => ({ Success: true, Found: o.Path === "host.txt", Path: o.Path, Size: 9, SyncStatus: "synced" }),
+  SyncDataFile: async () => ({ Success: true, SyncStatus: "synced" }),
+  OpenDataFile: async () => ({ Success: true }),
+  CopyFileToData: async () => ({ Success: true, SyncStatus: "synced" }),
+  Screenshot: async () => ({ Success: true, ScreenshotPath: "C:/tmp/shot.png", ErrMsg: "" }),
+  SpeakText: async (_ctx, o) => { await o.OnEvent(_ctx, { TaskID: "t1", Type: "completed" }); return { Success: true, TaskID: "t1" }; },
+  ListSpeechVoices: async () => ({ Success: true, Supported: true, Voices: [{ ID: "v1", Name: "Voice 1", Language: "en-US", IsDefault: true }] }),
+  StopSpeech: async () => ({ Success: true, Stopped: true }),
+  GetClipboardRevision: async () => ({ Success: true, Supported: true, Revision: "r1" }),
+  CopyIfUnchanged: async () => ({ Success: true, Written: true, Status: "written", NewRevision: "r2" }),
+  Notify: async (_ctx, m) => { calls.notify.push(m); },
+  MarkAttentionRead: async (_ctx, o) => { calls.markRead.push(o); return { success: true }; },
+  GetPluginInfo: async (_ctx, o) => ({ PluginId: o.PluginId, Installed: true, Enabled: true, Ready: true, Name: "Plugin1", Version: "2.0", TriggerKeywords: ["p1"] }),
+  GetOSPermissionStatus: async () => ({ Status: "granted" }),
+  RequestOSPermission: async () => ({ Status: "granted" }),
+  RemoveResult: async (_ctx, o) => { calls.removed.push(o); return { Success: true }; },
+  GetUpdatableResult: async () => ({ Id: "r1", Title: "UpTitle" }),
+  AIChatStream: async (_ctx, _model, _convs, _opts, cb) => {
+    await cb({ Status: "streaming", Data: "Hel", Reasoning: "", ToolCalls: [] });
+    await cb({ Status: "finished", Data: "Hello", Reasoning: "", ToolCalls: [] });
+  },
+  OnEnterPluginQuery: async (_ctx, cb) => { lifeCbs.enter = cb; },
+  OnLeavePluginQuery: async (_ctx, cb) => { lifeCbs.leave = cb; },
+  OnDeepLink: async (_ctx, cb) => { lifeCbs.deep = cb; },
+  OnUnload: async (_ctx, cb) => { lifeCbs.unload = cb; },
+  OnSubmit: async (_ctx, cb) => { lifeCbs.submit = cb; },
+  OnDragOut: async (_ctx, o) => { lifeCbs.drag = o.Callback; },
+  OnMRURestore: async (_ctx, cb) => { lifeCbs.mru = cb; },
+  OnGetDynamicSetting: async (_ctx, cb) => { lifeCbs.dyn = cb; },
   GetThemeColors: async () => ({ Background: "#000", Text: "#fff", Dark: true }),
   MatchStrings: async () => ({ Success: true, Matches: [] }),
   AcquireKeepAlive: async () => ({ Success: true, LeaseID: "lease-1" }),
@@ -1011,6 +1188,146 @@ assert.equal(res.Results[0]?.Title, "fetch=true", `un-budgeted fast fetch succee
   await reloadAction.Action(ctx, {});
   assert.ok(calls.triggerUnregistered.includes("trigtest"), `trigtest unregistered on reload: ${calls.triggerUnregistered.join(",")}`);
   assert.ok(calls.triggerUnregistered.includes("tt"), "alias trigger unregistered on reload");
+}
+
+// new host APIs: forwarding (drag/payloads/toolbar/tails), PushResults,
+// update_result conversion, tools/data/screenshot/speech/clipboard/ai/http
+{
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "features", RawQuery: "lua features", Id: "feat-q1",
+  });
+  const fr = res.Results.find((r) => String(r.Title).startsWith("flags="));
+  assert.ok(fr, `features result present, got ${res.Results[0]?.Title}`);
+  const flagParts = String(fr.Title).slice("flags=".length).split("/");
+  assert.equal(flagParts.length, 25, `features probes ran, got ${fr.Title}`);
+  assert.ok(!String(fr.Title).includes("0"), `all features probes pass, got ${fr.Title} / ${fr.SubTitle}`);
+  assert.equal(fr.DragData?.Type, "files", "drag forwarded");
+  assert.equal(fr.DragData?.Files?.[0], "C:/drag.txt", "drag files forwarded");
+  assert.equal(fr.DragData?.PreventHideAfterDrag, true, "drag prevent-hide forwarded");
+  assert.deepEqual((fr.Payloads ?? []).map((p) => p.Type), ["text", "url", "file"], "payload types forwarded");
+  assert.equal(fr.Payloads?.[0]?.Text, "hello", "text payload forwarded");
+  assert.equal(fr.Payloads?.[1]?.URL, "https://example.com", "url payload forwarded");
+  assert.equal(fr.Payloads?.[2]?.Path, "C:/f.txt", "file payload forwarded");
+  assert.equal(fr.Tails?.[0]?.TextCategory, "danger", "tail text_category forwarded");
+  assert.equal(fr.Tails?.[0]?.Id, "tail-hot", "tail id forwarded");
+  const toolAct = fr.Actions.find((a) => a.Name === "Tool");
+  const formAct = fr.Actions.find((a) => a.Name === "Formy");
+  assert.equal(toolAct?.ShowInToolbar, true, "execute show_in_toolbar forwarded");
+  assert.equal(formAct?.ShowInToolbar, true, "form show_in_toolbar forwarded");
+  assert.ok(formAct?.ContextData && typeof formAct.ContextData === "object", "form action carries ContextData");
+
+  assert.equal(calls.pushResults.length, 1, "push_results reached the host once");
+  assert.equal(calls.pushResults[0].q?.Id, "feat-q1", "push_results targets the running query");
+  assert.equal(calls.pushResults[0].results?.[0]?.Title, "Pushed1", "pushed result title");
+  assert.equal(calls.pushResults[0].results?.[0]?.DragData?.Files?.[0], "C:/x.mp4", "pushed drag forwarded");
+  assert.equal(calls.pushResults[0].results?.[0]?.Payloads?.[0]?.Type, "file", "pushed payload forwarded");
+
+  assert.equal(calls.updated.length, 1, "update_result reached the host once");
+  assert.equal(calls.updated[0]?.Title, "NewTitle", "update title converted");
+  assert.equal(calls.updated[0]?.Icon?.ImageData, "🔥", "update icon spec converted (wasmoon proxy no longer passed raw)");
+  assert.equal(calls.updated[0]?.DragData?.Files?.[0], "C:/a.txt", "update drag converted");
+  assert.equal(calls.updated[0]?.Payloads?.[0]?.Text, "pay1", "update payloads converted");
+
+  assert.ok(calls.notify.includes("hello notify"), "notify routed to host Notify");
+  assert.equal(calls.markRead[0]?.key, "k1", "attention_mark_read reached host");
+  assert.equal(calls.removed[0]?.ResultId, "r-old", "remove_result reached host");
+  assert.equal(calls.unregTool[0]?.Name, "echo", "tools.unregister reached host");
+  assert.equal(calls.unregAction[0]?.Id, "some-action", "result_action.unregister reached host");
+  assert.equal(calls.queryCmds[0]?.[0]?.Command, "featcmd", "register_query_commands reached host");
+  assert.ok(calls.toast.some((t) => t.Message === "ai=finished:Hello"), `ai chunk hook fired: ${calls.toast.map((t) => t.Message).join(" | ")}`);
+  assert.ok(calls.toast.some((t) => t.Message === "speech=completed:t1"), "speech event hook fired");
+
+  // streaming http: background job completes and reports via hook + status
+  await new Promise((r) => setTimeout(r, 900));
+  assert.ok(
+    calls.toast.some((t) => String(t.Message).startsWith("httpdone=stream1:")),
+    `http completed event reached hook: ${calls.toast.map((t) => t.Message).join(" | ")}`,
+  );
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "features status stream1", RawQuery: "lua features status stream1",
+  });
+  assert.equal(res.Results[0]?.Title, "streamstate=completed hasbody=1", `http status retains body, got ${res.Results[0]?.Title}`);
+
+  // data files: local fallback when host methods vanish
+  const savedRead = fakeApi.ReadDataFile;
+  const savedWrite = fakeApi.WriteDataFile;
+  const savedEnsure = fakeApi.EnsureDataFile;
+  fakeApi.ReadDataFile = undefined;
+  fakeApi.WriteDataFile = undefined;
+  fakeApi.EnsureDataFile = undefined;
+  res = await queryFn(ctx, {
+    Type: "input", TriggerKeyword: "lua", Command: "", Search: "features localdata", RawQuery: "lua features localdata",
+  });
+  assert.equal(res.Results[0]?.Title, "localdata=1", `local data fallback round-trip, got ${res.Results[0]?.Title}`);
+  fakeApi.ReadDataFile = savedRead;
+  fakeApi.WriteDataFile = savedWrite;
+  fakeApi.EnsureDataFile = savedEnsure;
+
+  // manifest: ai/deepLink features + generic widget slots
+  const manifest2 = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf-8"));
+  const featNames = (manifest2.Features ?? []).map((f) => f.Name);
+  assert.ok(featNames.includes("ai") && featNames.includes("deepLink"), `ai/deepLink features declared: ${featNames.join(",")}`);
+  const widgetIds = (manifest2.Widgets ?? []).map((w) => w.Id);
+  assert.deepEqual(widgetIds, ["lua-stats", "lua-gauges", "lua-charts", "lua-list", "lua-status", "lua-timer", "lua-media"], "generic widget slots declared");
+}
+
+// widgets: plugin hooks route to the script via the slot + Script setting,
+// and via template matching against the spec declaration
+{
+  assert.equal(typeof plugin.getWidgetSnapshots, "function", "getWidgetSnapshots implemented");
+  assert.equal(typeof plugin.runWidgetAction, "function", "runWidgetAction implemented");
+  const snapRes = await plugin.getWidgetSnapshots(ctx, {
+    Reason: "open",
+    Instances: [{ InstanceId: "i1", WidgetId: "lua-status", Settings: { script: "widgettest" } }],
+  });
+  const snap = snapRes.Snapshots?.[0];
+  assert.equal(snap?.Title, "W:lua-status", `widget snapshot returned, got ${JSON.stringify(snap)}`);
+  assert.equal(snap?.Status?.Title, "OK:widgettest", "widget snapshot settings passed through");
+  assert.equal(snap?.UpdatedAtMs, 1234, "widget updated_at_ms converted");
+  assert.equal(snap?.Actions?.[0]?.Id, "act1", "widget actions converted");
+
+  const snap2 = await plugin.getWidgetSnapshots(ctx, {
+    Reason: "interval",
+    Instances: [{ InstanceId: "i2", WidgetId: "lua-status", Settings: {} }],
+  });
+  assert.equal(snap2.Snapshots?.[0]?.Title, "W:lua-status", "widget routed by template declaration without Script setting");
+
+  const wa = await plugin.runWidgetAction(ctx, {
+    InstanceId: "i1", WidgetId: "lua-status", ActionId: "act1", Settings: { script: "widgettest" },
+  });
+  assert.equal(wa.Success, true, "widget action succeeds");
+  assert.ok(calls.toast.some((t) => t.Message === "wact=act1:i1"), "widget action hook fired");
+}
+
+// lifecycle callbacks: enter/leave/deep-link/submit/drag-out/mru/dynamic/unload
+{
+  for (const name of ["enter", "leave", "deep", "unload", "submit", "drag", "mru", "dyn"]) {
+    assert.equal(typeof lifeCbs[name], "function", `lifecycle callback registered: ${name}`);
+  }
+  await lifeCbs.enter(ctx);
+  await lifeCbs.leave(ctx);
+  await lifeCbs.deep(ctx, { foo: "bar" });
+  await lifeCbs.submit(ctx, { Values: { a: "1" }, ResultId: "r", ContextData: {} });
+  await lifeCbs.drag(ctx, { ResultId: "lua:lifetest:lifetest:0", Files: ["C:/x.txt"], Status: "success" });
+  const toasts = calls.toast.map((t) => t.Message);
+  assert.ok(toasts.includes("entered"), "on_enter_query fired");
+  assert.ok(toasts.includes("left"), "on_leave_query fired");
+  assert.ok(toasts.includes("deeplink=bar"), "on_deep_link fired with args");
+  assert.ok(toasts.includes("submit=1"), "on_submit fired with values");
+  assert.ok(toasts.includes("dragout=success:C:/x.txt"), "on_drag_out routed to owning command");
+
+  const mruRes = await lifeCbs.mru(ctx, {
+    PluginID: "p", Title: "T", SubTitle: "", Icon: { ImageType: "emoji", ImageData: "x" }, ContextData: {},
+  });
+  assert.equal(mruRes?.Title, "MRU:T", "on_mru_restore result built");
+
+  const dyn = await lifeCbs.dyn(ctx, "dyn1");
+  assert.equal(dyn?.Type, "textbox", "on_get_dynamic_setting returns a field definition");
+  assert.equal(dyn?.Value?.Key, "dyn1", "dynamic setting key");
+  assert.equal(dyn?.Value?.DefaultValue, "dv", "dynamic setting default");
+
+  await lifeCbs.unload(ctx);
+  assert.ok(calls.toast.map((t) => t.Message).includes("unloaded"), "on_unload fired");
 }
 
 slowServer.close();

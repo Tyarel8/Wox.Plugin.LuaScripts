@@ -13,7 +13,9 @@ export type Mode =
   | "resultAction"
   | "scheduled"
   | "alarm"
-  | "restore";
+  | "restore"
+  | "lifecycle"
+  | "widget";
 
 export interface RunState {
   mode: Mode;
@@ -59,6 +61,11 @@ export interface HostContext {
   scriptDir: string;
   /** See RunState.cancelToken; read by __host_is_canceled. */
   cancelToken?: { canceled: boolean };
+  /** Raw SDK Query object for the running query (PushResults target). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  queryRaw?: any;
+  /** Plain queryJson for the running query (PushResults fallback). */
+  queryJson?: Record<string, unknown> | null;
 }
 
 const FACTORY = new LuaFactory(path.join(__dirname, "glue.wasm"));
@@ -150,6 +157,19 @@ export const GLOBAL_HOOKS = [
   "on_toast_action",
   "on_download_progress",
   "on_audio_event",
+  "on_enter_query",
+  "on_leave_query",
+  "on_deep_link",
+  "on_unload",
+  "on_drag_out",
+  "on_widget_snapshot",
+  "on_widget_action",
+  "on_mru_restore",
+  "on_get_dynamic_setting",
+  "on_submit",
+  "on_ai_event",
+  "on_http_event",
+  "on_speech_event",
 ] as const;
 
 export type Target =

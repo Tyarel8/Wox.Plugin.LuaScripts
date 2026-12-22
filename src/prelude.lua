@@ -107,12 +107,16 @@ end
 wox.cache.write_json = function(key, value)
 	return wox.cache.write(key, wox.json.encode(value))
 end
+-- Host-backed when available (sync_status on results), local otherwise.
 wox.data = {
 	read = A(__host_data_read),
 	write = A(__host_data_write),
 	delete = A(__host_data_delete),
 	list = A(__host_data_list),
 	copy_to = A(__host_data_copy_to),
+	ensure = A(__host_data_ensure),
+	sync = A(__host_data_sync),
+	open = A(__host_data_open),
 }
 wox.db = {
 	exec = A(__host_db_exec),
@@ -125,6 +129,12 @@ wox.db = {
 wox.http = {
 	fetch = A(__host_http_fetch),
 	fetch_batch = A(__host_http_fetch_batch),
+	-- Streaming request: starts in the background, chunk events go to the
+	-- on_event hook (return false from it to cancel). status(id) reports
+	-- progress and, once completed, the retained body/body_base64.
+	start = A(__host_http_start),
+	status = A(__host_http_status),
+	cancel = A(__host_http_cancel),
 }
 -- fetch + JSON-decode in one call. Accepts a URL string or a fetch request
 -- table (extra opts fields are merged in). On failure returns nil, err, res
@@ -443,6 +453,15 @@ wox.update_preview = A(__host_update_preview)
 wox.update_preview_data = A(__host_update_preview_data)
 wox.keep_alive_acquire = A(__host_keep_alive_acquire)
 wox.keep_alive_release = A(__host_keep_alive_release)
+-- Stream result specs into the running query (bound to the current query;
+-- from deferred handlers synthesized from ctx.query.id). Returns
+-- {success, pushed}. Envelope extras (refinements/layout) are ignored:
+-- the host pushes results only.
+wox.push_results = A(__host_push_results)
+wox.remove_result = A(__host_remove_result)
+wox.get_updatable_result = A(__host_get_updatable_result)
+wox.notify = A(__host_notify)
+wox.attention_mark_read = A(__host_attention_mark_read)
 
 wox.alarm = {
 	create = A(__host_alarm_create),
@@ -456,6 +475,41 @@ wox.audio = {
 	effect = A(__host_audio_effect),
 	control = A(__host_audio_control),
 	state = A(__host_audio_state),
+}
+-- Host APIs with no local fallback (fail tables when the host lacks them).
+wox.speech = {
+	speak = A(__host_speech_speak),
+	stop = A(__host_speech_stop),
+}
+local speech_voices = A(__host_speech_voices)
+wox.speech.voices = function(language)
+	return speech_voices({ language = language })
+end
+wox.screenshot = A(__host_screenshot)
+wox.clipboard = {
+	revision = A(__host_clipboard_revision),
+	copy_if_unchanged = A(__host_clipboard_copy_if_unchanged),
+}
+wox.plugin_info = A(__host_plugin_info)
+wox.os_permission = {
+	status = A(__host_os_permission_status),
+	request = A(__host_os_permission_request),
+}
+wox.tools = {
+	list = A(__host_tools_list),
+	invoke = A(__host_tools_invoke),
+	unregister = A(__host_tools_unregister),
+}
+wox.result_action = {
+	unregister = A(__host_result_action_unregister),
+}
+wox.register_query_commands = A(__host_query_commands_register)
+wox.ai = {
+	-- chat_stream{model={provider=…,name=…} or "provider:model" JSON string,
+	-- conversations={{role=…,text=…},…}, options={thinking_mode=…,loop_policy=…},
+	-- on_chunk="on_ai_event"}: chunks go to the named hook as
+	-- {status, data, reasoning, tool_calls}; awaits the whole stream.
+	chat_stream = A(__host_ai_chat_stream),
 }
 wox.window = {
 	create = A(__host_window_create),
@@ -835,6 +889,7 @@ wox.action = {
 			toast = opts.toast,
 			hotkey = opts.hotkey and wox.util.normalize_hotkey(opts.hotkey) or nil,
 			default = opts.default,
+			show_in_toolbar = opts.show_in_toolbar,
 			icon = opts.icon,
 			data = opts.data,
 		}
@@ -845,6 +900,7 @@ wox.action = {
 			name = opts.name or "Open",
 			url = tostring(url or ""),
 			default = opts.default,
+			show_in_toolbar = opts.show_in_toolbar,
 			icon = opts.icon,
 			data = opts.data,
 		}
@@ -860,11 +916,47 @@ wox.action = {
 			name = opts.name or "Scope",
 			change_query = { args = args or {} },
 			default = opts.default,
+			show_in_toolbar = opts.show_in_toolbar,
 			prevent_hide = opts.prevent_hide ~= false,
 			icon = opts.icon,
 			hotkey = opts.hotkey and wox.util.normalize_hotkey(opts.hotkey) or nil,
 			data = opts.data,
 		}
+	end,
+}
+-- Result payload factories for cross-plugin result actions (see
+-- result.payloads); opts may carry title/data.
+wox.payload = {
+	text = function(text, opts)
+		opts = opts or {}
+		return { type = "text", text = tostring(text or ""), title = opts.title, data = opts.data }
+	end,
+	url = function(url, opts)
+		opts = opts or {}
+		return { type = "url", url = tostring(url or ""), title = opts.title, data = opts.data }
+	end,
+	file = function(path, opts)
+		opts = opts or {}
+		return { type = "file", path = tostring(path or ""), title = opts.title, data = opts.data }
+	end,
+	directory = function(path, opts)
+		opts = opts or {}
+		return { type = "directory", path = tostring(path or ""), title = opts.title, data = opts.data }
+	end,
+	files = function(paths, opts)
+		opts = opts or {}
+		return { type = "files", paths = paths or {}, title = opts.title, data = opts.data }
+	end,
+	image = function(path_or_url, opts)
+		opts = opts or {}
+		local v = tostring(path_or_url or "")
+		local spec = { type = "image", title = opts.title, data = opts.data }
+		if v:sub(1, 4) == "http" then spec.url = v else spec.path = v end
+		return spec
+	end,
+	custom = function(custom_type, data, opts)
+		opts = opts or {}
+		return { type = "custom", custom_type = tostring(custom_type or ""), data = data, title = opts.title }
 	end,
 }
 wox.result = {
@@ -944,6 +1036,9 @@ wox.env = function()
 end
 wox.plugin_dir = function()
 	return __host_plugin_dir()
+end
+wox.data_dir = function()
+	return __host_data_dir()
 end
 wox.script_dir = function()
 	return __wox_script_dir or ""

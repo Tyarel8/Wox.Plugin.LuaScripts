@@ -414,8 +414,10 @@ function buildAction(
       Icon: icon,
       IsDefault: isDefault,
       PreventHideAfterAction: jbool(spec, "prevent_hide", true),
+      ShowInToolbar: jbool(spec, "show_in_toolbar"),
       Hotkey: hotkey,
       SearchAliases: searchAliases,
+      ContextData: actionData,
       Form: fields,
       OnSubmit: async (ctx: unknown, formCtx: Any) => {
         const p = { ...payload, form: formCtx?.Values ?? {} };
@@ -430,6 +432,7 @@ function buildAction(
     Icon: icon,
     IsDefault: isDefault,
     PreventHideAfterAction: jbool(spec, "prevent_hide", false),
+    ShowInToolbar: jbool(spec, "show_in_toolbar"),
     Hotkey: hotkey,
     SearchAliases: searchAliases,
     ContextData: actionData,
@@ -439,28 +442,299 @@ function buildAction(
   };
 }
 
-function tailsFromSpec(spec: Record<string, unknown>, baseDir?: string): Any[] {
-  if (!Array.isArray(spec.tails)) return [];
+const TAIL_CATEGORIES = new Set(["default", "danger", "warning", "success"]);
+
+export function tailsFromArray(v: unknown, baseDir?: string): Any[] {
+  if (!Array.isArray(v)) return [];
   const out: Any[] = [];
-  for (const t of spec.tails as unknown[]) {
+  for (const t of v as unknown[]) {
     if (typeof t === "string") {
       out.push({ Type: "text", Text: t });
     } else if (t && typeof t === "object") {
       const o = t as Record<string, unknown>;
       const img = o.image !== undefined ? imageFromSpec(o.image, baseDir) : undefined;
+      const tail: Any = {};
       if (img) {
-        const tail: Any = { Type: "image", Image: img };
+        tail.Type = "image";
+        tail.Image = img;
         if (typeof o.width === "number") tail.ImageWidth = o.width;
         if (typeof o.height === "number") tail.ImageHeight = o.height;
-        if (typeof o.tooltip === "string") tail.Tooltip = o.tooltip;
-        out.push(tail);
       } else {
         const text = joptStr(o, "text") ?? joptStr(o, "title") ?? joptStr(o, "label") ?? "";
-        if (text) out.push({ Type: "text", Text: text });
+        if (!text) continue;
+        tail.Type = "text";
+        tail.Text = text;
+        const cat = jstr(o, "text_category") || jstr(o, "category");
+        if (TAIL_CATEGORIES.has(cat)) tail.TextCategory = cat;
       }
+      if (typeof o.tooltip === "string") tail.Tooltip = o.tooltip;
+      const tid = jstr(o, "id");
+      if (tid) tail.Id = tid;
+      const cd = o.context_data ?? o.data;
+      if (cd && typeof cd === "object" && !Array.isArray(cd)) tail.ContextData = dataStringMap(cd);
+      out.push(tail);
     }
   }
   return out;
+}
+
+function tailsFromSpec(spec: Record<string, unknown>, baseDir?: string): Any[] {
+  return tailsFromArray(spec.tails, baseDir);
+}
+
+const PAYLOAD_TYPES = new Set(["text", "url", "file", "directory", "files", "image", "custom"]);
+
+/**
+ * Result payloads for cross-plugin result actions: each entry is a string
+ * (text payload) or `{ type = "text|url|file|directory|files|image|custom",
+ * text/url/path/paths/title/custom_type/data }`. Without payloads,
+ * LuaScripts results are invisible to other plugins' result actions
+ * (including this plugin's own "Run Lua script…").
+ */
+export function payloadsFromSpec(v: unknown): Any[] | undefined {
+  if (!Array.isArray(v) || v.length === 0) return undefined;
+  const out: Any[] = [];
+  for (const p of v as unknown[]) {
+    if (typeof p === "string") {
+      out.push({ Type: "text", Text: p });
+      continue;
+    }
+    if (!p || typeof p !== "object" || Array.isArray(p)) continue;
+    const o = p as Record<string, unknown>;
+    const ty = jstr(o, "type") || jstr(o, "Type");
+    if (!PAYLOAD_TYPES.has(ty)) continue;
+    const payload: Any = { Type: ty };
+    const custom = jstr(o, "custom_type") || jstr(o, "CustomType");
+    if (custom) payload.CustomType = custom;
+    const text = joptStr(o, "text") ?? joptStr(o, "Text");
+    if (text !== undefined) payload.Text = text;
+    const url = joptStr(o, "url") ?? joptStr(o, "URL");
+    if (url !== undefined) payload.URL = url;
+    const pth = joptStr(o, "path") ?? joptStr(o, "Path");
+    if (pth !== undefined) payload.Path = pth;
+    const paths = Array.isArray(o.paths) ? o.paths : Array.isArray(o.Paths) ? o.Paths : undefined;
+    if (paths) payload.Paths = (paths as unknown[]).filter((x): x is string => typeof x === "string");
+    const title = joptStr(o, "title") ?? joptStr(o, "Title");
+    if (title !== undefined) payload.Title = title;
+    const data = o.data ?? o.Data;
+    if (data && typeof data === "object" && !Array.isArray(data)) payload.Data = data;
+    out.push(payload);
+  }
+  return out.length ? out : undefined;
+}
+
+/**
+ * Native drag-out data: `drag = "C:/file"` / `drag = { "a", "b" }` /
+ * `drag = { files = {…}, prevent_hide_after_drag = true }` (alias
+ * `drag_data`). Absolute paths only (the desktop shell transfers them).
+ */
+export function dragFromSpec(v: unknown): Any | undefined {
+  if (typeof v === "string") {
+    return v ? { Type: "files", Files: [v] } : undefined;
+  }
+  if (Array.isArray(v)) {
+    const files = (v as unknown[]).filter((x): x is string => typeof x === "string" && !!x);
+    return files.length ? { Type: "files", Files: files } : undefined;
+  }
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    const rawFiles = Array.isArray(o.files) ? o.files : Array.isArray(o.Files) ? o.Files
+      : Array.isArray(o.paths) ? o.paths : Array.isArray(o.Paths) ? o.Paths : undefined;
+    const files = (rawFiles ?? []).filter((x): x is string => typeof x === "string" && !!x);
+    if (!files.length) return undefined;
+    const drag: Any = { Type: "files", Files: files };
+    if (jbool(o, "prevent_hide_after_drag") || jbool(o, "PreventHideAfterDrag")) {
+      drag.PreventHideAfterDrag = true;
+    }
+    return drag;
+  }
+  return undefined;
+}
+
+// --- widget snapshots ---------------------------------------------------------
+// WidgetSnapshot fields accept snake_case (Lua style) or PascalCase (host
+// style); charts/series keep the host PascalCase WoxView shape (pass
+// `chart = { type = "line-chart", Series = {…} }` or `raw = {…}` for a full
+// host-shaped snapshot). Widget icons are strings (emoji or image spec
+// data) in the SDK shape.
+
+function wStr(o: Record<string, unknown>, snake: string, pascal: string): string | undefined {
+  const v = o[snake] ?? o[pascal];
+  return typeof v === "string" ? v : v === undefined || v === null ? undefined : String(v);
+}
+function wNum(o: Record<string, unknown>, snake: string, pascal: string): number | undefined {
+  const v = o[snake] ?? o[pascal];
+  return typeof v === "number" ? v : undefined;
+}
+function wIconStr(v: unknown): string | undefined {
+  if (typeof v === "string") return v;
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    const o = v as Record<string, unknown>;
+    const d = joptStr(o, "data") ?? joptStr(o, "ImageData") ?? joptStr(o, "emoji") ?? joptStr(o, "url");
+    return d ? d : undefined;
+  }
+  return undefined;
+}
+function wSpans(v: unknown): Any[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: Any[] = [];
+  for (const s of v as unknown[]) {
+    if (typeof s === "string") out.push({ Text: s });
+    else if (s && typeof s === "object") {
+      const o = s as Record<string, unknown>;
+      const span: Any = {};
+      const text = wStr(o, "text", "Text"); if (text !== undefined) span.Text = text;
+      const icon = wIconStr(o.icon ?? o.Icon); if (icon !== undefined) span.Icon = icon;
+      const tint = o.icon_tint ?? o.IconTint; if (tint !== undefined) span.IconTint = tint;
+      const color = o.color ?? o.Color; if (color !== undefined) span.Color = color;
+      const tooltip = wStr(o, "tooltip", "Tooltip"); if (tooltip !== undefined) span.Tooltip = tooltip;
+      const tone = wStr(o, "tone", "Tone"); if (tone !== undefined) span.Tone = tone;
+      out.push(span);
+    }
+  }
+  return out;
+}
+function wMetric(m: unknown): Any | undefined {
+  if (!m || typeof m !== "object" || Array.isArray(m)) return undefined;
+  const o = m as Record<string, unknown>;
+  const out: Any = {};
+  const id = wStr(o, "id", "Id"); if (id !== undefined) out.Id = id;
+  const label = wStr(o, "label", "Label"); if (label !== undefined) out.Label = label;
+  const value = wStr(o, "value", "Value"); if (value !== undefined) out.Value = value;
+  const unit = wStr(o, "unit", "Unit"); if (unit !== undefined) out.Unit = unit;
+  const subtitle = wStr(o, "subtitle", "Subtitle"); if (subtitle !== undefined) out.Subtitle = subtitle;
+  const icon = wIconStr(o.icon ?? o.Icon); if (icon !== undefined) out.Icon = icon;
+  const fraction = wNum(o, "fraction", "Fraction"); if (fraction !== undefined) out.Fraction = fraction;
+  const style = wStr(o, "style", "Style"); if (style !== undefined) out.Style = style;
+  if (o.is_stale === true || o.IsStale === true) out.IsStale = true;
+  const tooltip = wStr(o, "tooltip", "Tooltip"); if (tooltip !== undefined) out.Tooltip = tooltip;
+  // WoxViewColor values pass through untouched (already plain data here).
+  const color = o.color ?? o.Color; if (color !== undefined) out.Color = color;
+  const tint = o.icon_tint ?? o.IconTint; if (tint !== undefined) out.IconTint = tint;
+  const accs = wSpans(o.accessories ?? o.Accessories); if (accs) out.Accessories = accs;
+  const aids = o.action_ids ?? o.ActionIds;
+  if (Array.isArray(aids)) out.ActionIds = aids.filter((x): x is string => typeof x === "string");
+  return out;
+}
+function wClock(o: Record<string, unknown>): Any {
+  const out: Any = {};
+  const elapsed = wNum(o, "elapsed_ms", "ElapsedMs"); if (elapsed !== undefined) out.ElapsedMs = elapsed;
+  const duration = wNum(o, "duration_ms", "DurationMs"); if (duration !== undefined) out.DurationMs = duration;
+  const observed = wNum(o, "observed_at_ms", "ObservedAtMs"); if (observed !== undefined) out.ObservedAtMs = observed;
+  if (o.running === true || o.Running === true) out.Running = true;
+  if (o.countdown === true || o.Countdown === true) out.Countdown = true;
+  const ends = wNum(o, "ends_at_ms", "EndsAtMs"); if (ends !== undefined) out.EndsAtMs = ends;
+  const started = wNum(o, "started_at_ms", "StartedAtMs"); if (started !== undefined) out.StartedAtMs = started;
+  const paused = wNum(o, "paused_at_ms", "PausedAtMs"); if (paused !== undefined) out.PausedAtMs = paused;
+  const subtitle = wStr(o, "subtitle", "Subtitle"); if (subtitle !== undefined) out.Subtitle = subtitle;
+  const color = o.color ?? o.Color; if (color !== undefined) out.Color = color;
+  return out;
+}
+
+export function widgetSnapshotFromSpec(out: unknown, instanceId: string): Any {
+  const snap: Any = { InstanceId: instanceId };
+  if (!out || typeof out !== "object" || Array.isArray(out)) {
+    snap.Error = "on_widget_snapshot returned no snapshot table";
+    return snap;
+  }
+  const o = out as Record<string, unknown>;
+  const raw = o.raw ?? o.Raw;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    Object.assign(snap, raw as Record<string, unknown>);
+    snap.InstanceId = instanceId;
+    return snap;
+  }
+  const updated = wNum(o, "updated_at_ms", "UpdatedAtMs");
+  if (updated !== undefined) snap.UpdatedAtMs = updated;
+  const title = wStr(o, "title", "Title"); if (title !== undefined) snap.Title = title;
+  const titleIcon = wIconStr(o.title_icon ?? o.TitleIcon); if (titleIcon !== undefined) snap.TitleIcon = titleIcon;
+  const gaugeStyle = wStr(o, "gauge_style", "GaugeStyle"); if (gaugeStyle !== undefined) snap.GaugeStyle = gaugeStyle;
+  const layout = wStr(o, "list_layout", "ListLayout"); if (layout !== undefined) snap.ListLayout = layout;
+  const err = wStr(o, "error", "Error"); if (err !== undefined && err) snap.Error = err;
+  const cardIds = o.card_action_ids ?? o.CardActionIds;
+  if (Array.isArray(cardIds)) snap.CardActionIds = cardIds.filter((x): x is string => typeof x === "string");
+  const empty = o.empty_state ?? o.EmptyState;
+  if (empty && typeof empty === "object" && !Array.isArray(empty)) {
+    const e = empty as Record<string, unknown>;
+    const es: Any = { Title: wStr(e, "title", "Title") ?? "" };
+    const sub = wStr(e, "subtitle", "Subtitle"); if (sub !== undefined) es.Subtitle = sub;
+    const icon = wIconStr(e.icon ?? e.Icon); if (icon !== undefined) es.Icon = icon;
+    const tint = e.icon_tint ?? e.IconTint; if (tint !== undefined) es.IconTint = tint;
+    snap.EmptyState = es;
+  }
+  for (const [snake, pascal] of [["stats", "Stats"], ["gauges", "Gauges"]] as const) {
+    const arr = o[snake] ?? o[pascal];
+    if (Array.isArray(arr)) {
+      const converted = (arr as unknown[]).map(wMetric).filter(Boolean);
+      if (converted.length) snap[pascal] = converted;
+    }
+  }
+  const items = o.items ?? o.Items;
+  if (Array.isArray(items)) {
+    snap.Items = (items as unknown[]).flatMap((it) => {
+      if (!it || typeof it !== "object" || Array.isArray(it)) return [];
+      const io = it as Record<string, unknown>;
+      const item: Any = { Title: wStr(io, "title", "Title") ?? "" };
+      const sub = wStr(io, "subtitle", "Subtitle"); if (sub !== undefined) item.Subtitle = sub;
+      const sc = io.subtitle_color ?? io.SubtitleColor; if (sc !== undefined) item.SubtitleColor = sc;
+      const icon = wIconStr(io.icon ?? io.Icon); if (icon !== undefined) item.Icon = icon;
+      const tint = io.icon_tint ?? io.IconTint; if (tint !== undefined) item.IconTint = tint;
+      const tip = wStr(io, "icon_tooltip", "IconTooltip"); if (tip !== undefined) item.IconTooltip = tip;
+      const acc = wStr(io, "accessory", "Accessory"); if (acc !== undefined) item.Accessory = acc;
+      const accs = wSpans(io.accessories ?? io.Accessories); if (accs) item.Accessories = accs;
+      const id = wStr(io, "id", "Id"); if (id !== undefined) item.Id = id;
+      const aid = wStr(io, "action_id", "ActionId"); if (aid !== undefined) item.ActionId = aid;
+      const aids = io.action_ids ?? io.ActionIds;
+      if (Array.isArray(aids)) item.ActionIds = aids.filter((x): x is string => typeof x === "string");
+      return [item];
+    });
+  }
+  const status = o.status ?? o.Status;
+  if (typeof status === "string") snap.Status = { Title: status };
+  else if (status && typeof status === "object" && !Array.isArray(status)) {
+    const so = status as Record<string, unknown>;
+    const st: Any = { Title: wStr(so, "title", "Title") ?? "" };
+    const desc = wStr(so, "description", "Description"); if (desc !== undefined) st.Description = desc;
+    snap.Status = st;
+  }
+  const timer = o.timer ?? o.Timer;
+  if (timer && typeof timer === "object" && !Array.isArray(timer)) snap.Timer = wClock(timer as Record<string, unknown>);
+  const media = o.media ?? o.Media;
+  if (media && typeof media === "object" && !Array.isArray(media)) {
+    const mo = media as Record<string, unknown>;
+    const med: Any = { Title: wStr(mo, "title", "Title") ?? "" };
+    const sub = wStr(mo, "subtitle", "Subtitle"); if (sub !== undefined) med.Subtitle = sub;
+    const cover = wIconStr(mo.cover ?? mo.Cover); if (cover !== undefined) med.Cover = cover;
+    const appIcon = wIconStr(mo.app_icon ?? mo.AppIcon); if (appIcon !== undefined) med.AppIcon = appIcon;
+    const pos = mo.position ?? mo.Position;
+    if (pos && typeof pos === "object" && !Array.isArray(pos)) med.Position = wClock(pos as Record<string, unknown>);
+    for (const [s, p] of [["play_pause_action_id", "PlayPauseActionId"], ["previous_action_id", "PreviousActionId"], ["next_action_id", "NextActionId"]] as const) {
+      const v = wStr(mo, s, p); if (v !== undefined) med[p] = v;
+    }
+    snap.Media = med;
+  }
+  // Charts keep the host PascalCase WoxView shape verbatim.
+  const chart = o.chart ?? o.Chart;
+  if (chart && typeof chart === "object") snap.Chart = chart;
+  const charts = o.charts ?? o.Charts;
+  if (Array.isArray(charts)) snap.Charts = charts;
+  const pages = o.chart_pages ?? o.ChartPages;
+  if (Array.isArray(pages)) snap.ChartPages = pages;
+  const actions = o.actions ?? o.Actions;
+  if (Array.isArray(actions)) {
+    snap.Actions = (actions as unknown[]).flatMap((a) => {
+      if (!a || typeof a !== "object" || Array.isArray(a)) return [];
+      const ao = a as Record<string, unknown>;
+      const act: Any = { Id: wStr(ao, "id", "Id") ?? "", Title: wStr(ao, "title", "Title") ?? "" };
+      const tt = wStr(ao, "toolbar_title", "ToolbarTitle"); if (tt !== undefined) act.ToolbarTitle = tt;
+      const aliases = ao.search_aliases ?? ao.SearchAliases;
+      if (Array.isArray(aliases)) act.SearchAliases = aliases.filter((x): x is string => typeof x === "string");
+      return act.Id ? [act] : [];
+    });
+  }
+  const titleAccs = wSpans(o.title_accessory ?? o.TitleAccessory);
+  if (titleAccs) snap.TitleAccessory = titleAccs;
+  return snap;
 }
 
 export const RESTORE_SPEC_KEY = "__wox_restore_spec";
@@ -560,6 +834,10 @@ export function resultFromSpec(
       result.GroupScore = typeof g.score === "number" ? g.score : 0;
     }
   }
+  const payloads = payloadsFromSpec(spec.payloads);
+  if (payloads) result.Payloads = payloads;
+  const drag = dragFromSpec(spec.drag ?? spec.drag_data);
+  if (drag) result.DragData = drag;
   if (spec.preview && typeof spec.preview === "object") {
     const p = previewFromSpec(spec.preview, inv.scriptDir);
     if (p) {
@@ -1153,9 +1431,10 @@ return {
   match_exact = true,          -- only surface when the full name is typed
   persist = true,              -- optional: pooled engine; wox.persist survives calls
   timeout_ms = 10000,          -- optional: budget (ms) for every hook of this command
-  budgets = { query = 2000, action = 30000 }, -- optional per-hook budgets (query/action/tick/alarm/restore/tool/result_action)
+  budgets = { query = 2000, action = 30000 }, -- optional per-hook budgets (query/action/tick/alarm/restore/tool/result_action/widget/lifecycle)
   debounce_ms = 150,        -- optional: coalesce fast typing; superseded queries are canceled (wox.is_canceled())
   alarms = { { name = "refresh", period_ms = 86400000, data = {} } }, -- optional declarative alarms (registered at load)
+  widgets = { { id = "clock1", name = "Clock", template = "status" } }, -- optional widget declarations (stats/gauges/charts/list/status/timer/media)
 
   on_query = function(q)
     -- q.args (array), q:rest() (joined), q.search, q.raw_query,
@@ -1188,15 +1467,30 @@ return {
   on_alarm = function(a) end,
   on_tick = function() end,             -- every 60s when scheduled ticks are enabled
   on_restore = function(req) return { title = req.title } end,
+  on_widget_snapshot = function(req)     -- req: instance_id/widget_id/settings/reason
+    return { title = "…", status = { title = "OK" } }
+  end,
+  on_widget_action = function(req) return true end, -- req.action_id set; return false to fail
+  -- lifecycle (all optional; globals broadcast, spec fields run for their command):
+  -- on_enter_query(ev) · on_leave_query(ev) · on_deep_link(args)
+  -- on_unload() · on_drag_out({result_id, files, status})
+  -- on_mru_restore(req) -> result spec · on_get_dynamic_setting(key) -> field spec
 }
 \`\`\`
 
 Result fields: \`title\` (required), \`subtitle\`, \`icon\`, \`id\`, \`score\`,
-\`group\`, \`tails = { "text", { image = …, tooltip = … } }\`,
+\`group\`, \`tails = { "text", { image = …, tooltip = …, width/height, text_category = "danger|warning|success", id, context_data } }\`,
 \`preview = { type = "text|markdown|image|url|file|woxview", data = … }\`
 (\`default_hidden = true\` starts the preview pane hidden; Ctrl/Cmd+P toggles it),
+\`drag = "C:/path" | { "a", "b" } | { files = {…}, prevent_hide_after_drag = true }\`
+(native file drag-out; alias \`drag_data\`),
+\`payloads = { wox.payload.text(…), { type = "url", url = … }, … }\`
+(cross-plugin result actions — without payloads other plugins\' actions never
+appear on your results; strings are text payloads),
 \`identity_key\`, \`dynamic\`, \`exclude_from_homepage\`,
 \`restore_cache = true\` (snapshot this result so restore rebuilds it verbatim — no on_restore needed).
+Actions accept \`show_in_toolbar = true\` (execute and form) besides
+\`default\`/\`prevent_hide\`/\`hotkey\`/\`icon\`/\`search_aliases\`/\`data\`.
 Scores are relative within a command's results: for an explicitly invoked
 command the plugin adds a 1,000,000 boost on top of the authored score, so
 authored differences (e.g. 30 vs 10) keep their order. Equal or absent
@@ -1213,31 +1507,49 @@ the same (\`wox.script_dir()\`).
 
 ## The \`wox.*\` API (all of Wox, from Lua)
 
-- UI: \`wox.toast\`, \`wox.toolbar_show/clear\`, \`wox.attention_push\`,
+- UI: \`wox.toast\`, \`wox.notify(msg)\`, \`wox.toolbar_show/clear\`,
+  \`wox.attention_push\`, \`wox.attention_mark_read(key)\`,
   \`wox.refresh_query\`, \`wox.change_query\`, \`wox.hide_app/show_app/is_visible\`,
-  \`wox.theme_colors\`, \`wox.update_result\`, \`wox.update_preview(_data)\`,
+  \`wox.theme_colors\`, \`wox.update_result\` (full spec: title/subtitle/icon/preview/tails/payloads/drag/actions),
+  \`wox.remove_result(id[, selected_id])\`, \`wox.get_updatable_result(id)\`,
+  \`wox.push_results(results)\` (stream specs into the running query; replaces
+  defer+refresh_query loops), \`wox.update_preview(_data)\`, \`wox.screenshot{hide_annotation_toolbar, auto_confirm}\`,
   \`wox.window.create/show/hide/close/set_options/content_*/get_bounds/save_file\`
-- Clipboard/launch: \`wox.copy\`, \`wox.open_url\`, \`wox.exec(cmd)\`, \`wox.spawn(exe, args)\`
+- Clipboard/launch: \`wox.copy\`, \`wox.open_url\`, \`wox.exec(cmd)\`, \`wox.spawn(exe, args)\`,
+  \`wox.clipboard.revision()\`, \`wox.clipboard.copy_if_unchanged{expected_revision, text|image}\`
 - Network: \`wox.http.fetch{…}\`, \`wox.http.fetch_batch{…}\` (per-request
   \`id\`/\`key\` is echoed on each result; result also has \`by_id\`),
   \`wox.http.fetch_json(url)\` (decoded, or nil+err+raw-response; extra
   returns are always raw-response + body), \`wox.http.fetch_cached{url, ttl_ms, stale_if_error, retry_after_ms, retries, force, json}\`
-  (TTL cache + stale fallback in one call), \`wox.download.start{…}\`
-  (with \`on_progress\` hook), \`wox.archive.open/read_next/close\`
+  (TTL cache + stale fallback in one call),
+  \`wox.http.start{url, on_event="on_http_event"} / status(id) / cancel(id)\`
+  (background streaming; chunk events carry data/data_base64, completed
+  status carries the retained body; hook returning false cancels),
+  \`wox.ai.chat_stream{model, conversations, options, on_chunk="on_ai_event"}\`
+  (host AI streaming; awaits completion, chunks via hook),
+  \`wox.download.start{…}\` (with \`on_progress\` hook), \`wox.archive.open/read_next/close\`
 - Files: \`wox.fs.list_dir/dirs/files/stat/read_file/write_file/read_text/exists/is_dir/exists_any/stat_many/open_folder/…\` (relative paths
-  resolve against the script folder), \`wox.data.read/write/delete/list/copy_to\`,
+  resolve against the script folder),
+  \`wox.data.read/write/delete/list/copy_to/ensure/sync/open\` (host-backed with
+  \`sync_status\` when available, local otherwise), \`wox.data_dir()\`,
   \`wox.cache.read/write/delete\`, \`wox.cache.read_json/write_json\`,
   \`wox.cache.get_or_fetch(key, ttl_ms, fn)\` (fresh -> fn -> stale)
 - State: \`wox.setting.get/set/list/set_many\`, \`wox.db.exec/query/delete/rename\`
   (private SQLite), \`wox.match(query, candidates)\`, \`wox.json.encode/decode\`
   (decode returns plain Lua tables), \`wox.json.to_lua(v)\`,
+  \`wox.tools.list(plugin_id?)/invoke(plugin_id, name, args)/unregister(name)\`
+  (other plugins\' PluginTools), \`wox.result_action.unregister(id)\`,
+  \`wox.register_query_commands(commands)\`,
+  \`wox.plugin_info(plugin_id)\`, \`wox.os_permission.status/request(permission[, reason])\`,
+  \`wox.speech.speak{text, voice, rate, on_event}/voices(language?)/stop(task_id?)\`,
   \`wox.util.trim/truncate/fold/cap_first/is_table/percent_encode/replace_all/contains/starts_with/ends_with/split\`,
   \`wox.util.fuzzy_score(tokens, fields)\` / \`fuzzy_match\` (folded multi-token AND scoring),
   \`wox.util.parse_ini(text, section?)\`, \`wox.util.normalize_hotkey\`, \`wox.util.favicon_url(host)\`,
   \`q:refinement(id)\`, \`q.search\`/\`q.args\`/\`q.context_data\` (always present)
 - Factories: \`wox.preview.markdown(title, fields, opts)\`,
   \`wox.action.copy(text, opts)\` / \`wox.action.open(url, opts)\` /
-  \`wox.action.scope(args, opts)\` (rewrite the query to this command),
+  \`wox.action.scope(args, opts)\` (rewrite the query to this command; all take
+  \`show_in_toolbar\`), \`wox.payload.text/url/file/directory/files/image/custom\`,
   \`wox.result.error(title, err, opts)\`
 - Time/misc: \`wox.alarm.create/clear/get/list/clear_all\`,
   \`wox.defer(fn, delay_ms, data)\` (run actions[fn] later; pair with \`wox.update_result\`),
@@ -1248,6 +1560,24 @@ the same (\`wox.script_dir()\`).
 - Lua stdlib: full 5.4 (string patterns, table, math, utf8, coroutine,
   os.time/date). \`os.execute\` routes through \`wox.exec\`; \`io\`/\`debug\` are
   removed — use \`wox.fs\` instead.
+
+Widgets: declare \`widgets\` in the spec and implement \`on_widget_snapshot(req)\`
+(return a snapshot spec: title/stats/gauges/items/status/timer/media/actions,
+snake_case; charts keep the host PascalCase \`chart = { type = …, Series = … }\`
+shape, or pass \`raw = {…}\` for a full host-shaped snapshot) plus
+\`on_widget_action(req)\`. Core only instantiates the generic
+\`LuaScripts widget (<template>)\` slots declared in plugin.json — set the
+instance\'s **Script or command** setting to your command (or fill the optional
+declared-id setting, or rely on template matching against your \`widgets\`
+declarations; global \`on_widget_snapshot\` functions serve any instance).
+
+Lifecycle hooks (optional; top-level globals broadcast to every script,
+spec fields / actions run for their command): \`on_enter_query\`,
+\`on_leave_query\` (plugin query focus), \`on_deep_link(args)\`,
+\`on_unload()\`, \`on_drag_out({result_id, files, status})\` (after a result
+drag finishes; routed to the owning command when the id parses),
+\`on_mru_restore(req)\` (deprecated host path; \`on_restore\` stays primary),
+\`on_get_dynamic_setting(key)\` (return a form field spec), \`on_submit\`.
 
 Scripts are reloaded automatically when files change (and with \`lua reload\`).
 Mutating \`wox.*\` calls are disabled while a script loads, so top-level code

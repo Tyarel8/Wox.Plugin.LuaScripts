@@ -25,6 +25,13 @@ export const runtime = {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     _ctx: any,
   ): Promise<unknown> => null,
+  /** Result-spec -> SDK Result[] conversion for PushResults (set by
+   *  index.ts, which owns result building). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  pushResultsImpl: null as null | ((host: HostContext, specs: unknown) => Promise<boolean>),
+  /** Lua update_result spec -> SDK UpdatableResult conversion (index.ts). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  updateResultImpl: null as null | ((host: HostContext, opts: Obj) => Promise<boolean>),
 };
 
 let cachedPluginVersion: string | null = null;
@@ -64,6 +71,31 @@ function pathArg(v: unknown): string {
 function strArray(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 }
+
+/** Lua image spec (`{type=…, data=…}` or `"emoji:x"`) -> SDK WoxImage.
+ *  Already-host-shaped `{ImageType, ImageData}` passes through. */
+function woxImageFromLua(v: unknown): Obj | undefined {
+  if (typeof v === "string") {
+    for (const [prefix, ty] of [["emoji:", "emoji"], ["url:", "url"], ["svg:", "svg"], ["absolute:", "absolute"], ["relative:", "relative"], ["theme:", "theme"], ["base64:", "base64"], ["fileicon:", "fileicon"]] as const) {
+      if (v.startsWith(prefix)) return { ImageType: ty, ImageData: v.slice(prefix.length) };
+    }
+    return v ? { ImageType: "emoji", ImageData: v } : undefined;
+  }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const o = asObj(v);
+  if (typeof o.ImageType === "string") return o;
+  const ty = str(o.type);
+  const data = str(o.data) || str(o.emoji) || str(o.url) || str(o.svg) || str(o.path);
+  if (!data && !ty) return undefined;
+  const known = ["emoji", "url", "svg", "absolute", "relative", "theme", "base64", "fileicon", "filetypeicon"];
+  return { ImageType: known.includes(ty) ? ty : "emoji", ImageData: data };
+}
+
+function errObj(e: unknown): Obj | undefined {
+  if (!e || typeof e !== "object") return e === undefined || e === null ? undefined : { code: "", message: String(e) };
+  const o = e as Obj;
+  return { code: str(o.Code ?? o.code), message: str(o.Message ?? o.message) };
+}
 function fail(err_msg: string): Obj {
   return { success: false, err_msg };
 }
@@ -83,6 +115,11 @@ const MUTATING = new Set([
   "setting_set_many", "toolbar_show", "toolbar_clear", "attention_push",
   "refresh_query", "change_query", "hide_app", "show_app", "update_result",
   "update_preview", "update_preview_data", "keep_alive_acquire", "keep_alive_release",
+  "push_results", "http_start", "http_cancel", "ai_chat_stream", "tools_invoke",
+  "tools_unregister", "result_action_unregister", "query_commands_register",
+  "data_ensure", "data_sync", "data_open", "screenshot", "speech_speak", "speech_stop",
+  "clipboard_copy_if_unchanged", "notify", "attention_mark_read", "os_permission_request",
+  "remove_result",
 ]);
 
 function gate(name: string, host: HostContext): Obj | null {
@@ -298,6 +335,54 @@ function downloadJson(j: DownloadJob): Obj {
 }
 
 // ---------------------------------------------------------------------------
+// streaming HTTP requests (StartHttpRequest/GetHttpRequestStatus/CancelHttpRequest
+// equivalents, Node-fetch backed like wox.http.fetch). Jobs live at module
+// scope so they survive the invocation that started them; chunk events go
+// to the script's on_event hook (returning false cancels, like the SDK).
+// The completed body is retained (capped) for wox.http.status retrieval.
+
+interface HttpStreamJob {
+  id: string;
+  state: "pending" | "streaming" | "completed" | "failed" | "canceled";
+  statusCode: number;
+  finalUrl: string;
+  bytesReceived: number;
+  contentLength: number;
+  headers: Record<string, string>;
+  errCode: string;
+  errMsg: string;
+  controller: AbortController | null;
+  chunks: Buffer[];
+  storedBytes: number;
+  maxBytes: number;
+  hook: string | null;
+  inv: { source: string; label: string; command: string };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any;
+  responseBinary: boolean;
+}
+const httpJobs = new Map<string, HttpStreamJob>();
+let httpSeq = 0;
+
+function httpStatusJson(j: HttpStreamJob): Obj {
+  return {
+    id: j.id, state: j.state, status_code: j.statusCode, final_url: j.finalUrl,
+    bytes_received: j.bytesReceived, content_length: j.contentLength,
+    blocked_host: "", err_code: j.errCode, err_msg: j.errMsg,
+  };
+}
+
+async function fireHttpEvent(j: HttpStreamJob, ev: Obj): Promise<boolean> {
+  if (!j.hook) return true;
+  try {
+    const cont = await runtime.runHook(j.inv.source, j.inv.label, j.inv.command, j.hook, [ev], j.ctx);
+    return cont !== false;
+  } catch {
+    return true;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // archives (zip + tar.gz, fully in memory)
 
 interface ArchiveEntry { name: string; data: Buffer }
@@ -402,6 +487,7 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
   reg("__host_is_canceled", () => host.cancelToken?.canceled === true);
   reg("__host_env", () => host.envJson ?? {});
   reg("__host_plugin_dir", () => runtime.pluginDir);
+  reg("__host_data_dir", () => runtime.dataDir);
   reg("__host_normalize_hotkey", (h: unknown) => normalizeHotkey(h, process.platform === "darwin"));
   reg("__host_plugin_version", () => pluginVersion());
   reg("__host_platform", () => runtime.platform);
@@ -553,17 +639,34 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
     try { fs.rmSync(safeJoin(cacheDir(), String(key ?? "")), { force: true }); return ok(); }
     catch (e) { return fail(String(e)); }
   }));
+  // Data files prefer the host-managed APIs (sync status, atomicity) when
+  // the host offers them; the local filesystem fallback targets the same
+  // data folder, so behavior is identical on older hosts.
+  const hostData = (m: string) => (typeof api?.[m] === "function" ? api[m] : null);
   reg("__host_data_read", async (optsRaw: unknown) => {
     const o = optsRaw && typeof optsRaw === "object" ? asObj(optsRaw) : {};
     const rel = pathArg(optsRaw);
-    const filePath = safeJoin(dataDir(), rel);
     const binary = bool(o.binary);
+    const hostFn = hostData("ReadDataFile");
+    if (hostFn) {
+      try {
+        const r = await hostFn.call(api, ctx, { Path: rel, Binary: binary });
+        return {
+          success: r?.Success !== false, err_msg: str(r?.ErrMsg),
+          found: bool(r?.Found), path: str(r?.Path) || rel, size: num(r?.Size) ?? 0,
+          data: str(r?.Data), data_base64: str(r?.DataBase64),
+          sync_status: str(r?.SyncStatus) || undefined,
+        };
+      } catch { /* fall through to local */ }
+    }
+    const filePath = safeJoin(dataDir(), rel);
     try {
       const buf = fs.readFileSync(filePath);
       return ok({
         found: true, path: rel, size: buf.length,
         data: binary ? "" : buf.toString("utf-8"),
         data_base64: binary ? buf.toString("base64") : "",
+        sync_status: "local_only",
       });
     } catch (e) {
       const err = e as NodeJS.ErrnoException;
@@ -573,26 +676,57 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
   });
   reg("__host_data_write", gated("data_write", async (optsRaw: unknown) => {
     const o = asObj(optsRaw);
-    const p = safeJoin(dataDir(), str(o.path));
+    const rel = str(o.path);
+    const hostFn = hostData("WriteDataFile");
+    if (hostFn) {
+      try {
+        const opt: Obj = { Path: rel, Sync: bool(o.sync) };
+        if (o.base64 !== undefined || o.data_base64 !== undefined) opt.DataBase64 = str(o.base64) || str(o.data_base64);
+        else opt.Data = str(o.text) || str(o.data);
+        const r = await hostFn.call(api, ctx, opt);
+        if (r?.Success === false) return fail(str(r?.ErrMsg) || "WriteDataFile failed");
+        return ok({ path: str(r?.Path) || rel, size: num(r?.Size) ?? 0, sync_status: str(r?.SyncStatus) || undefined });
+      } catch { /* fall through to local */ }
+    }
+    const p = safeJoin(dataDir(), rel);
     ensureDir(path.dirname(p));
     if (o.base64 !== undefined || o.data_base64 !== undefined) {
       const b64 = str(o.base64) || str(o.data_base64);
       fs.writeFileSync(p, Buffer.from(b64, "base64"));
-      return ok({ path: str(o.path), size: Buffer.from(b64, "base64").length });
+      return ok({ path: rel, size: Buffer.from(b64, "base64").length, sync_status: "local_only" });
     }
     const text = str(o.text) || str(o.data);
     fs.writeFileSync(p, text);
-    return ok({ path: str(o.path), size: Buffer.byteLength(text) });
+    return ok({ path: rel, size: Buffer.byteLength(text), sync_status: "local_only" });
   }));
   reg("__host_data_delete", gated("data_delete", async (optsRaw: unknown) => {
     const o = asObj(optsRaw);
-    const p = safeJoin(dataDir(), str(o.path) || String(optsRaw ?? ""));
-    fs.rmSync(p, { force: true });
+    const rel = str(o.path) || String(optsRaw ?? "");
+    const hostFn = hostData("DeleteDataFile");
+    if (hostFn) {
+      try {
+        const r = await hostFn.call(api, ctx, { Path: rel });
+        if (r?.Success === false) return fail(str(r?.ErrMsg) || "DeleteDataFile failed");
+        return ok();
+      } catch { /* fall through to local */ }
+    }
+    fs.rmSync(safeJoin(dataDir(), rel), { force: true });
     return ok();
   }));
   reg("__host_data_list", async (optsRaw: unknown) => {
     const o = asObj(optsRaw);
     const prefix = str(o.prefix);
+    const hostFn = hostData("ListDataFiles");
+    if (hostFn) {
+      try {
+        const r = await hostFn.call(api, ctx, { Prefix: prefix });
+        const files = ((r?.Files ?? []) as Obj[]).map((f) => ({
+          path: str(f.Path), size: num(f.Size) ?? 0,
+          mod_time_unix: num(f.ModTimeUnix) ?? 0, sync_status: str(f.SyncStatus) || undefined,
+        }));
+        return ok({ root_path: str(r?.RootPath) || dataDir(), files, truncated: bool(r?.Truncated) });
+      } catch { /* fall through to local */ }
+    }
     const root = safeJoin(dataDir(), prefix);
     const files: Obj[] = [];
     const walk = (dir: string) => {
@@ -605,7 +739,7 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
           const st = fs.statSync(full);
           files.push({
             path: path.relative(dataDir(), full).replace(/\\/g, "/"),
-            size: st.size, mod_time_unix: Math.floor(st.mtimeMs / 1000),
+            size: st.size, mod_time_unix: Math.floor(st.mtimeMs / 1000), sync_status: "local_only",
           });
         }
         if (files.length > 5000) return;
@@ -616,11 +750,80 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
   });
   reg("__host_data_copy_to", gated("data_copy_to", async (optsRaw: unknown) => {
     const o = asObj(optsRaw);
+    const hostFn = hostData("CopyFileToData");
+    if (hostFn) {
+      try {
+        const r = await hostFn.call(api, ctx, {
+          SourcePath: str(o.source_path), DestPath: str(o.dest_path), Sync: bool(o.sync),
+        });
+        if (r?.Success === false) return fail(str(r?.ErrMsg) || "CopyFileToData failed");
+        return ok({ path: str(r?.Path) || str(o.dest_path), size: num(r?.Size) ?? 0, sync_status: str(r?.SyncStatus) || undefined });
+      } catch { /* fall through to local */ }
+    }
     const dest = safeJoin(dataDir(), str(o.dest_path));
     ensureDir(path.dirname(dest));
     fs.copyFileSync(str(o.source_path), dest);
-    return ok({ path: str(o.dest_path), size: fs.statSync(dest).size });
+    return ok({ path: str(o.dest_path), size: fs.statSync(dest).size, sync_status: "local_only" });
   }));
+  reg("__host_data_ensure", gated("data_ensure", async (optsRaw: unknown) => {
+    const o = asObj(optsRaw);
+    const rel = str(o.path) || pathArg(optsRaw);
+    const hostFn = hostData("EnsureDataFile");
+    if (hostFn) {
+      try {
+        const r = await hostFn.call(api, ctx, { Path: rel });
+        if (r?.Success === false) return fail(str(r?.ErrMsg) || "EnsureDataFile failed");
+        return ok({ found: bool(r?.Found), path: str(r?.Path) || rel, size: num(r?.Size) ?? 0, sync_status: str(r?.SyncStatus) || undefined });
+      } catch { /* fall through to local */ }
+    }
+    try {
+      const st = fs.statSync(safeJoin(dataDir(), rel));
+      return ok({ found: true, path: rel, size: st.size, sync_status: "local_only" });
+    } catch {
+      return ok({ found: false, path: rel, size: 0, sync_status: "local_only" });
+    }
+  }));
+  reg("__host_data_sync", gated("data_sync", async (optsRaw: unknown) => {
+    const o = asObj(optsRaw);
+    const rel = str(o.path) || pathArg(optsRaw);
+    const hostFn = hostData("SyncDataFile");
+    if (hostFn) {
+      try {
+        const r = await hostFn.call(api, ctx, { Path: rel });
+        if (r?.Success === false) return fail(str(r?.ErrMsg) || "SyncDataFile failed");
+        return ok({ path: str(r?.Path) || rel, size: num(r?.Size) ?? 0, sync_status: str(r?.SyncStatus) || undefined });
+      } catch { /* fall through to local */ }
+    }
+    return ok({ path: rel, sync_status: "local_only" });
+  }));
+  reg("__host_data_open", gated("data_open", async (optsRaw: unknown) => {
+    const o = asObj(optsRaw);
+    const rel = str(o.path) || pathArg(optsRaw);
+    const hostFn = hostData("OpenDataFile");
+    if (hostFn) {
+      try {
+        const r = await hostFn.call(api, ctx, { Path: rel, Reveal: bool(o.reveal) });
+        if (r?.Success === false) return fail(str(r?.ErrMsg) || "OpenDataFile failed");
+        return ok({ revealed: bool(r?.Revealed) });
+      } catch { /* fall through to local */ }
+    }
+    const target = safeJoin(dataDir(), rel);
+    const platform = process.platform;
+    const cmd = platform === "win32" ? "explorer.exe" : platform === "darwin" ? "open" : "xdg-open";
+    const child = spawn(cmd, [bool(o.reveal) ? path.dirname(target) : target], { detached: true, stdio: "ignore" });
+    child.unref();
+    return ok({ revealed: bool(o.reveal) });
+  }));
+  reg("__host_data_folder", async () => {
+    const hostFn = hostData("GetDataFolder");
+    if (hostFn) {
+      try {
+        const r = await hostFn.call(api, ctx, {});
+        if (typeof r?.Path === "string" && r.Path) return ok({ path: r.Path });
+      } catch { /* fall through to local */ }
+    }
+    return ok({ path: dataDir() });
+  });
 
   // db (SQLite via node:sqlite) --------------------------------------------------
   const dbPath = (name: string, scope: string) =>
@@ -742,6 +945,138 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
     return ok({ results });
   }));
 
+  reg("__host_http_start", gated("http_start", async (optsRaw: unknown) => {
+    const o = asObj(optsRaw);
+    const id = str(o.id) || `http-${++httpSeq}-${Date.now()}`;
+    const existing = httpJobs.get(id);
+    if (existing && (existing.state === "pending" || existing.state === "streaming")) {
+      return ok({ id, already_running: true, status: httpStatusJson(existing) });
+    }
+    const maxBytes = num(o.max_response_bytes) ?? 16 * 1024 * 1024;
+    const job: HttpStreamJob = {
+      id, state: "pending", statusCode: 0, finalUrl: "", bytesReceived: 0,
+      contentLength: 0, headers: {}, errCode: "", errMsg: "",
+      controller: new AbortController(), chunks: [], storedBytes: 0,
+      maxBytes, hook: o.on_event ? String(o.on_event) : null,
+      inv: currentInvocation(), ctx, responseBinary: bool(o.response_binary),
+    };
+    httpJobs.set(id, job);
+    const url = str(o.url);
+    const method = (str(o.method) || "GET").toUpperCase();
+    const headers = (o.headers && typeof o.headers === "object" ? o.headers : {}) as Record<string, string>;
+    const timeoutMs = num(o.timeout_ms);
+    let timedOut = false;
+    const timer = timeoutMs && timeoutMs > 0
+      ? setTimeout(() => { timedOut = true; job.controller?.abort(); }, timeoutMs)
+      : null;
+    void (async () => {
+      try {
+        const init: RequestInit = {
+          method, headers,
+          redirect: bool(o.follow_redirects, true) ? "follow" : "manual",
+          signal: job.controller?.signal,
+        };
+        if (o.body !== undefined && method !== "GET" && method !== "HEAD") init.body = String(o.body);
+        if (o.body_base64 !== undefined && method !== "GET" && method !== "HEAD") init.body = Buffer.from(str(o.body_base64), "base64");
+        const res = await fetch(url, init);
+        job.statusCode = res.status;
+        job.finalUrl = res.url;
+        job.contentLength = Number(res.headers.get("content-length") ?? 0);
+        res.headers.forEach((v, k) => { job.headers[k] = v; });
+        job.state = "streaming";
+        const proceed = await fireHttpEvent(job, {
+          id, type: "headers", status_code: res.status, headers: job.headers,
+          final_url: res.url, bytes_received: 0, content_length: job.contentLength,
+          err_code: "", err_msg: "",
+        });
+        if (!proceed) { job.controller?.abort(); return; }
+        const reader = res.body?.getReader();
+        if (!reader) throw new Error("no response body");
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = Buffer.from(value);
+          job.bytesReceived += chunk.length;
+          if (job.bytesReceived > maxBytes) {
+            job.errCode = "response_too_large";
+            job.errMsg = `response exceeded max_response_bytes (${maxBytes})`;
+            job.controller?.abort();
+            return;
+          }
+          if (job.storedBytes < maxBytes) {
+            job.chunks.push(chunk);
+            job.storedBytes += chunk.length;
+          }
+          const cont = await fireHttpEvent(job, {
+            id, type: "chunk", status_code: job.statusCode, final_url: job.finalUrl,
+            data: job.responseBinary ? "" : chunk.toString("utf-8"),
+            data_base64: job.responseBinary ? chunk.toString("base64") : "",
+            bytes_received: job.bytesReceived, content_length: job.contentLength,
+            err_code: "", err_msg: "",
+          });
+          if (!cont) { job.controller?.abort(); return; }
+        }
+        job.state = "completed";
+        await fireHttpEvent(job, {
+          id, type: "completed", status_code: job.statusCode, final_url: job.finalUrl,
+          bytes_received: job.bytesReceived, content_length: job.contentLength,
+          err_code: "", err_msg: "",
+        });
+      } catch (e) {
+        if (job.controller?.signal.aborted || timedOut) {
+          if (job.errCode === "response_too_large") {
+            job.state = "failed";
+          } else if (timedOut) {
+            job.state = "failed";
+            job.errCode = "timeout";
+            job.errMsg = `timed out after ${timeoutMs}ms`;
+          } else {
+            job.state = "canceled";
+            job.errCode = "canceled";
+          }
+        } else {
+          job.state = "failed";
+          job.errCode = "network_error";
+          job.errMsg = String(e);
+        }
+        await fireHttpEvent(job, {
+          id, type: job.state === "canceled" ? "canceled" : "failed",
+          status_code: job.statusCode, final_url: job.finalUrl,
+          bytes_received: job.bytesReceived, content_length: job.contentLength,
+          err_code: job.errCode, err_msg: job.errMsg,
+        });
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    })();
+    return ok({ id, already_running: false, status: httpStatusJson(job) });
+  }));
+  reg("__host_http_status", async (optsRaw: unknown) => {
+    const o = optsRaw && typeof optsRaw === "object" && !Array.isArray(optsRaw) ? asObj(optsRaw) : null;
+    const id = o ? str(o.id) : String(optsRaw ?? "");
+    const job = httpJobs.get(id);
+    if (!job) {
+      return {
+        success: true, err_msg: "", found: false,
+        status: { id, state: "failed", status_code: 0, final_url: "", bytes_received: 0, content_length: 0, blocked_host: "", err_code: "", err_msg: "unknown request id" },
+        body: "", body_base64: "",
+      };
+    }
+    const bodyBuf = Buffer.concat(job.chunks);
+    return ok({
+      found: true, status: httpStatusJson(job),
+      body: job.state === "completed" && !job.responseBinary ? bodyBuf.toString("utf-8") : "",
+      body_base64: job.state === "completed" && job.responseBinary ? bodyBuf.toString("base64") : "",
+    });
+  });
+  reg("__host_http_cancel", gated("http_cancel", async (optsRaw: unknown) => {
+    const o = optsRaw && typeof optsRaw === "object" && !Array.isArray(optsRaw) ? asObj(optsRaw) : null;
+    const id = o ? str(o.id) : String(optsRaw ?? "");
+    const job = httpJobs.get(id);
+    if (job) job.controller?.abort();
+    return ok({ canceled: !!job });
+  }));
+
   reg("__host_net_request_permission", gated("net_request_permission", async (optsRaw: unknown) => {
     const o = asObj(optsRaw);
     return ok({ granted_hosts: strArray(o.hosts), denied_hosts: [] });
@@ -833,12 +1168,272 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
     return ok({ granted_paths: [...grantedFs] });
   }));
 
+  // AI chat streaming (host API; requires the plugin `ai` feature) ---------------
+  reg("__host_ai_chat_stream", gated("ai_chat_stream", async (optsRaw: unknown) => {
+    const o = asObj(optsRaw);
+    if (typeof api.AIChatStream !== "function") {
+      return fail("AIChatStream unavailable (requires a Wox build with the ai feature)");
+    }
+    const inv = currentInvocation();
+    const hook = str(o.on_chunk) || str(o.on_event) || "on_ai_event";
+    let model: unknown = o.model;
+    if (model && typeof model === "object" && !Array.isArray(model)) {
+      const m = asObj(model);
+      model = {
+        Provider: str(m.provider ?? m.Provider),
+        Name: str(m.name ?? m.Name),
+        ...(str(m.provider_alias ?? m.ProviderAlias) ? { ProviderAlias: str(m.provider_alias ?? m.ProviderAlias) } : {}),
+      };
+    }
+    const convs = ((o.conversations as Obj[] | undefined) ?? []).map((c0) => {
+      const c = asObj(c0);
+      return {
+        Role: str(c.role ?? c.Role) || "user",
+        Text: str(c.text ?? c.Text),
+        ...(str(c.reasoning ?? c.Reasoning) ? { Reasoning: str(c.reasoning ?? c.Reasoning) } : {}),
+        Timestamp: num(c.timestamp ?? c.Timestamp) ?? Date.now(),
+      };
+    });
+    const oo = o.options && typeof o.options === "object" && !Array.isArray(o.options) ? asObj(o.options) : {};
+    const lp = oo.loop_policy && typeof oo.loop_policy === "object" && !Array.isArray(oo.loop_policy) ? asObj(oo.loop_policy) : {};
+    const options: Obj = {};
+    if (str(oo.thinking_mode)) options.ThinkingMode = str(oo.thinking_mode);
+    const loop: Obj = {};
+    if (num(lp.max_iterations) !== undefined) loop.MaxIterations = num(lp.max_iterations);
+    if (lp.retry_on_failure !== undefined) loop.RetryOnFailure = bool(lp.retry_on_failure);
+    if (num(lp.max_retries) !== undefined) loop.MaxRetries = num(lp.max_retries);
+    if (num(lp.timeout_ms) !== undefined) loop.TimeoutMs = num(lp.timeout_ms);
+    if (Object.keys(loop).length) options.LoopPolicy = loop;
+    let chunks = 0;
+    let streamErr = "";
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await api.AIChatStream(ctx, model, convs, options, async (data: any) => {
+        chunks++;
+        const ev = {
+          status: str(data?.Status),
+          data: str(data?.Data),
+          reasoning: str(data?.Reasoning),
+          tool_calls: ((data?.ToolCalls ?? []) as Obj[]).map((tc) => ({
+            id: str(tc.Id), name: str(tc.Name), arguments: tc.Arguments ?? null,
+            status: str(tc.Status), delta: str(tc.Delta), response: str(tc.Response),
+          })),
+        };
+        if (ev.status === "error") streamErr = ev.data || "AI stream error";
+        await runtime.runHook(inv.source, inv.label, inv.command, hook, [ev], ctx);
+      });
+    } catch (e) { return fail(String(e)); }
+    if (streamErr) return fail(streamErr);
+    return ok({ chunks });
+  }));
+
+  // cross-plugin tools / query commands -------------------------------------------
+  reg("__host_tools_list", async (optsRaw: unknown) => {
+    const o = optsRaw && typeof optsRaw === "object" && !Array.isArray(optsRaw) ? asObj(optsRaw) : {};
+    if (typeof api.ListPluginTools !== "function") return fail("ListPluginTools unavailable");
+    try {
+      const r = await api.ListPluginTools(ctx, { PluginId: str(o.plugin_id) || undefined });
+      const tools = ((r?.Tools ?? []) as Obj[]).map((t) => {
+        const tool = (t.Tool ?? {}) as Obj;
+        return {
+          plugin_id: str(t.PluginId), plugin_name: str(t.PluginName),
+          tool: {
+            name: str(tool.Name), description: str(tool.Description),
+            input_schema: tool.InputSchema ?? null, output_schema: tool.OutputSchema ?? null,
+            annotations: tool.Annotations ?? null,
+          },
+        };
+      });
+      return ok({ tools, error: errObj(r?.Error) ?? null });
+    } catch (e) { return fail(String(e)); }
+  });
+  reg("__host_tools_invoke", gated("tools_invoke", async (optsRaw: unknown, nameArg?: unknown, argsArg?: unknown) => {
+    // Accept both invoke{plugin_id=…, name=…, arguments=…} and
+    // invoke(plugin_id, name, arguments) positional forms.
+    const o = typeof optsRaw === "string"
+      ? { plugin_id: optsRaw, name: nameArg, arguments: argsArg }
+      : asObj(optsRaw);
+    if (typeof api.InvokePluginTool !== "function") return fail("InvokePluginTool unavailable");
+    try {
+      const args = o.arguments ?? o.args ?? o.input ?? {};
+      const r = await api.InvokePluginTool(ctx, {
+        PluginId: str(o.plugin_id), Name: str(o.name),
+        Arguments: toPlain(args) as Obj,
+      });
+      return {
+        success: !r?.Error, err_msg: str(r?.Error?.Message),
+        output: r?.Output ?? null, error: errObj(r?.Error) ?? null,
+      };
+    } catch (e) { return fail(String(e)); }
+  }));
+  reg("__host_tools_unregister", gated("tools_unregister", async (name: unknown) => {
+    const toolName = name && typeof name === "object" ? str(asObj(name).name) : String(name ?? "");
+    if (typeof api.UnregisterPluginTool !== "function") return fail("UnregisterPluginTool unavailable");
+    try {
+      const r = await api.UnregisterPluginTool(ctx, { Name: toolName });
+      return { success: !r?.Error, err_msg: str(r?.Error?.Message), error: errObj(r?.Error) ?? null };
+    } catch (e) { return fail(String(e)); }
+  }));
+  reg("__host_result_action_unregister", gated("result_action_unregister", async (id: unknown) => {
+    const aid = id && typeof id === "object" ? str(asObj(id).id) : String(id ?? "");
+    if (typeof api.UnregisterResultAction !== "function") return fail("UnregisterResultAction unavailable");
+    try {
+      const r = await api.UnregisterResultAction(ctx, { Id: aid });
+      return { success: r?.Success !== false && !r?.Error, err_msg: str(r?.ErrMsg ?? r?.Error?.Message) };
+    } catch (e) { return fail(String(e)); }
+  }));
+  reg("__host_query_commands_register", gated("query_commands_register", async (cmdsRaw: unknown) => {
+    if (typeof api.RegisterQueryCommands !== "function") return fail("RegisterQueryCommands unavailable");
+    const cmds = ((Array.isArray(cmdsRaw) ? cmdsRaw : []) as Obj[]).map((c0) => {
+      const c = asObj(c0);
+      return {
+        Command: str(c.command ?? c.Command ?? c.name),
+        Description: str(c.description ?? c.Description),
+        Aliases: strArray(c.aliases ?? c.Aliases),
+        DebounceMs: num(c.debounce_ms ?? c.DebounceMs),
+        QueryHint: c.query_hint ?? c.QueryHint ?? undefined,
+      };
+    }).filter((c) => c.Command);
+    try {
+      await api.RegisterQueryCommands(ctx, cmds);
+      return ok({ registered: cmds.length });
+    } catch (e) { return fail(String(e)); }
+  }));
+
+  // screenshot / speech / clipboard revision / notify / plugin info / OS perms ------
+  reg("__host_screenshot", gated("screenshot", async (optsRaw: unknown) => {
+    const o = optsRaw && typeof optsRaw === "object" && !Array.isArray(optsRaw) ? asObj(optsRaw) : {};
+    if (typeof api.Screenshot !== "function") return fail("Screenshot unavailable in this host");
+    try {
+      const r = await api.Screenshot(ctx, {
+        HideAnnotationToolbar: bool(o.hide_annotation_toolbar),
+        AutoConfirm: bool(o.auto_confirm),
+      });
+      return { success: bool(r?.Success), path: str(r?.ScreenshotPath), err_msg: str(r?.ErrMsg) };
+    } catch (e) { return fail(String(e)); }
+  }));
+  reg("__host_speech_speak", gated("speech_speak", async (optsRaw: unknown) => {
+    const o = asObj(optsRaw);
+    if (typeof api.SpeakText !== "function") return fail("SpeakText unavailable in this host");
+    const inv = currentInvocation();
+    const hook = str(o.on_event) || "on_speech_event";
+    try {
+      const r = await api.SpeakText(ctx, {
+        Text: str(o.text),
+        Language: str(o.language) || undefined,
+        Voice: str(o.voice) || undefined,
+        Rate: num(o.rate), Pitch: num(o.pitch), Volume: num(o.volume),
+        OnEvent: async (ectx: unknown, ev: Obj) => {
+          await runtime.runHook(inv.source, inv.label, inv.command, hook, [{
+            task_id: str(ev.TaskID), type: str(ev.Type), err_msg: str(ev.ErrMsg),
+          }], ectx);
+        },
+      });
+      return { success: bool(r?.Success), task_id: str(r?.TaskID), err_msg: str(r?.ErrMsg) };
+    } catch (e) { return fail(String(e)); }
+  }));
+  reg("__host_speech_voices", async (optsRaw: unknown) => {
+    const o = optsRaw && typeof optsRaw === "object" && !Array.isArray(optsRaw) ? asObj(optsRaw) : {};
+    if (typeof api.ListSpeechVoices !== "function") return fail("ListSpeechVoices unavailable in this host");
+    try {
+      const r = await api.ListSpeechVoices(ctx, { Language: str(o.language) || undefined });
+      const voices = ((r?.Voices ?? []) as Obj[]).map((v) => ({
+        id: str(v.ID), name: str(v.Name), language: str(v.Language),
+        gender: str(v.Gender) || undefined, is_default: bool(v.IsDefault),
+      }));
+      return { success: bool(r?.Success, true), supported: bool(r?.Supported), voices, err_msg: str(r?.ErrMsg) };
+    } catch (e) { return fail(String(e)); }
+  });
+  reg("__host_speech_stop", gated("speech_stop", async (arg: unknown) => {
+    const taskId = arg && typeof arg === "object" && !Array.isArray(arg)
+      ? str(asObj(arg).task_id ?? asObj(arg).TaskID) : String(arg ?? "");
+    if (typeof api.StopSpeech !== "function") return fail("StopSpeech unavailable in this host");
+    try {
+      const r = await api.StopSpeech(ctx, taskId ? { TaskID: taskId } : {});
+      return { success: bool(r?.Success, true), stopped: bool(r?.Stopped), err_msg: str(r?.ErrMsg) };
+    } catch (e) { return fail(String(e)); }
+  }));
+  reg("__host_clipboard_revision", async () => {
+    if (typeof api.GetClipboardRevision !== "function") return fail("GetClipboardRevision unavailable");
+    try {
+      const r = await api.GetClipboardRevision(ctx, {});
+      return { success: bool(r?.Success), supported: bool(r?.Supported), revision: str(r?.Revision), err_msg: str(r?.ErrMsg) };
+    } catch (e) { return fail(String(e)); }
+  });
+  reg("__host_clipboard_copy_if_unchanged", gated("clipboard_copy_if_unchanged", async (optsRaw: unknown) => {
+    const o = asObj(optsRaw);
+    if (typeof api.CopyIfUnchanged !== "function") return fail("CopyIfUnchanged unavailable");
+    const contentRaw = o.content && typeof o.content === "object" && !Array.isArray(o.content) ? asObj(o.content) : o;
+    const img = contentRaw.image !== undefined ? woxImageFromLua(contentRaw.image) : undefined;
+    const content = img
+      ? { type: "image", text: "", woxImage: img }
+      : { type: "text", text: str(contentRaw.text) };
+    try {
+      const r = await api.CopyIfUnchanged(ctx, {
+        ExpectedRevision: str(o.expected_revision), Content: content,
+      });
+      return {
+        success: bool(r?.Success), written: bool(r?.Written), status: str(r?.Status),
+        new_revision: str(r?.NewRevision), err_msg: str(r?.ErrMsg),
+      };
+    } catch (e) { return fail(String(e)); }
+  }));
+  reg("__host_notify", gated("notify", async (msg: unknown) => {
+    const text = msg && typeof msg === "object" ? str(asObj(msg).message ?? asObj(msg).text) : String(msg ?? "");
+    try {
+      if (typeof api.Notify === "function") await api.Notify(ctx, text);
+      else await api.ShowToastMsg(ctx, { Message: text });
+      return ok();
+    } catch (e) { return fail(String(e)); }
+  }));
+  reg("__host_attention_mark_read", gated("attention_mark_read", async (key: unknown) => {
+    const k = key && typeof key === "object" ? str(asObj(key).key) : String(key ?? "");
+    if (typeof api.MarkAttentionRead !== "function") return fail("MarkAttentionRead unavailable");
+    try {
+      const r = await api.MarkAttentionRead(ctx, { key: k });
+      return { success: r?.success !== false && r?.Success !== false, err_msg: "" };
+    } catch (e) { return fail(String(e)); }
+  }));
+  reg("__host_plugin_info", async (id: unknown) => {
+    const pid = id && typeof id === "object" ? str(asObj(id).plugin_id ?? asObj(id).PluginId) : String(id ?? "");
+    if (typeof api.GetPluginInfo !== "function") return fail("GetPluginInfo unavailable");
+    try {
+      const r = await api.GetPluginInfo(ctx, { PluginId: pid });
+      return ok({
+        plugin_id: str(r?.PluginId), installed: bool(r?.Installed), enabled: bool(r?.Enabled),
+        ready: bool(r?.Ready), name: str(r?.Name), version: str(r?.Version),
+        icon: r?.Icon ?? null, trigger_keywords: strArray(r?.TriggerKeywords),
+        err_msg: str(r?.ErrMsg),
+      });
+    } catch (e) { return fail(String(e)); }
+  });
+  reg("__host_os_permission_status", async (arg: unknown) => {
+    const perm = arg && typeof arg === "object" ? str(asObj(arg).permission) || "microphone" : String(arg || "microphone");
+    if (typeof api.GetOSPermissionStatus !== "function") return ok({ status: "unsupported" });
+    try {
+      const r = await api.GetOSPermissionStatus(ctx, { Permission: perm });
+      return ok({ status: str(r?.Status) || "unsupported" });
+    } catch { return ok({ status: "unsupported" }); }
+  });
+  reg("__host_os_permission_request", gated("os_permission_request", async (arg: unknown) => {
+    const o = arg && typeof arg === "object" && !Array.isArray(arg) ? asObj(arg) : { permission: String(arg || "microphone") };
+    if (typeof api.RequestOSPermission !== "function") return ok({ status: "unsupported" });
+    try {
+      const r = await api.RequestOSPermission(ctx, {
+        Permission: str(o.permission) || "microphone",
+        Reason: str(o.reason) || undefined,
+      });
+      return ok({ status: str(r?.Status) || "unsupported" });
+    } catch (e) { return fail(String(e)); }
+  }));
+
   // clipboard / url / toast / ui --------------------------------------------------
   reg("__host_copy", gated("copy", async (arg: unknown) => {
     const v = arg && typeof arg === "object" ? asObj(arg) : { text: String(arg ?? "") };
     try {
-      if (v.image && typeof v.image === "object") {
-        await api.Copy(ctx, { type: "image", woxImage: v.image });
+      const img = v.image !== undefined ? woxImageFromLua(v.image) : undefined;
+      if (img) {
+        await api.Copy(ctx, { type: "image", woxImage: img });
       } else {
         await api.Copy(ctx, { type: "text", text: str(v.text) });
       }
@@ -966,8 +1561,18 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
       return ok({ matches });
     }
   });
+  reg("__host_push_results", gated("push_results", async (specsRaw: unknown) => {
+    if (!runtime.pushResultsImpl) return fail("PushResults unavailable in this host");
+    try {
+      const pushed = await runtime.pushResultsImpl(host, toPlain(specsRaw));
+      return ok({ pushed });
+    } catch (e) { return fail(String(e)); }
+  }));
   reg("__host_update_result", gated("update_result", async (optsRaw: unknown) => {
     const o = asObj(optsRaw);
+    if (runtime.updateResultImpl) {
+      try { return await runtime.updateResultImpl(host, o); } catch { return false; }
+    }
     try {
       await api.UpdateResult(ctx, {
         Id: str(o.id), Title: str(o.title) || undefined,
@@ -977,6 +1582,33 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
       return true;
     } catch { return false; }
   }));
+  reg("__host_remove_result", gated("remove_result", async (optsRaw: unknown, selectedArg?: unknown) => {
+    const o = optsRaw && typeof optsRaw === "object" && !Array.isArray(optsRaw)
+      ? asObj(optsRaw) : { id: String(optsRaw ?? ""), selected_result_id: selectedArg };
+    if (typeof api.RemoveResult !== "function") return fail("RemoveResult unavailable");
+    try {
+      const r = await api.RemoveResult(ctx, {
+        ResultId: str(o.id ?? o.result_id),
+        SelectedResultId: str(o.selected_result_id) || undefined,
+      });
+      return { success: bool(r?.Success), err_msg: str(r?.ErrMsg) };
+    } catch (e) { return fail(String(e)); }
+  }));
+  reg("__host_get_updatable_result", async (id: unknown) => {
+    if (typeof api.GetUpdatableResult !== "function") return fail("GetUpdatableResult unavailable");
+    try {
+      const r = await api.GetUpdatableResult(ctx, String(id ?? ""));
+      if (!r) return ok({ found: false, result: null });
+      return ok({
+        found: true,
+        result: {
+          id: str(r.Id), title: str(r.Title), subtitle: str(r.SubTitle),
+          icon: r.Icon ?? null, payloads: r.Payloads ?? null,
+          tails: r.Tails ?? null, preview: r.Preview ?? null, drag_data: r.DragData ?? null,
+        },
+      });
+    } catch (e) { return fail(String(e)); }
+  });
   reg("__host_update_preview", gated("update_preview", async (optsRaw: unknown) => {
     const o = asObj(optsRaw);
     try {
@@ -1035,7 +1667,11 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
     if (num(o.period_ms) !== undefined || num(o.period) !== undefined) {
       periodMs = num(o.period_ms) ?? num(o.period) ?? periodMs;
     }
-    const payload = JSON.stringify({ script: inv.label, command: inv.command, payload: o.data ?? null });
+    const queryId = typeof host.queryJson?.id === "string" ? host.queryJson.id : "";
+    const payload = JSON.stringify({
+      script: inv.label, command: inv.command, payload: o.data ?? null,
+      ...(queryId ? { query_id: queryId } : {}),
+    });
     const existing = alarms.get(name);
     if (existing?.timer) clearTimeout(existing.timer);
     alarms.set(name, { name, fireAt, periodMs, data: payload });
@@ -1044,6 +1680,7 @@ export function registerHost(engine: LuaEngine, host: HostContext) {
       void runtime.runHook(inv.source, inv.label, inv.command, "on_alarm", [{
         name: a.name, scheduled_at: a.scheduled_at, period_ms: a.period_ms,
         data: unwrapAlarmPayload(a.data), missed: a.missed,
+        ...(queryId ? { query_id: queryId } : {}),
       }], ctx);
     });
     return ok({ alarm: { name, scheduled_at: fireAt, period_ms: periodMs, data: o.data ?? null } });

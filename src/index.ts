@@ -10,6 +10,7 @@ import {
   scriptDirOf,
   type BudgetHook,
   type CommandMeta,
+  type DiscoveredScript,
   type Registry,
 } from "./discover";
 import {
@@ -18,18 +19,25 @@ import {
   commandListing,
   decodeDataMap,
   doctorResults,
+  dragFromSpec,
   drainLintWarnings,
   editScriptAction,
   emptyResult,
   errorResult,
+  formFields,
   globalPrefixCompletions,
   helpResults,
   imageFromSpec,
   newScriptResult,
   openFolderNative,
+  payloadsFromSpec,
+  previewFromSpec,
+  resultFromSpec,
   scopeQueryText,
   setupResults,
+  tailsFromArray,
   truncate,
+  widgetSnapshotFromSpec,
   type BuiltinDeps,
   type Invocation,
   type ResultDeps,
@@ -78,6 +86,8 @@ class LuaScriptsPlugin implements Plugin {
     this.init = this.init.bind(this);
     this.query = this.query.bind(this);
     this.restoreQueryResult = this.restoreQueryResult.bind(this);
+    this.getWidgetSnapshots = this.getWidgetSnapshots.bind(this);
+    this.runWidgetAction = this.runWidgetAction.bind(this);
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -278,6 +288,7 @@ class LuaScriptsPlugin implements Plugin {
     command: string,
     envJson: Record<string, unknown> | null,
     cancelToken?: { canceled: boolean },
+    queryExtra?: { queryRaw?: unknown; queryJson?: Record<string, unknown> | null },
   ): HostContext {
     const script =
       this.registry.scripts.find((s) => s.stem === label) ??
@@ -297,6 +308,8 @@ class LuaScriptsPlugin implements Plugin {
       cacheDir: this.cacheDir,
       scriptDir: script ? scriptDirOf(script, this.dataDir) : "",
       cancelToken,
+      queryRaw: queryExtra?.queryRaw,
+      queryJson: queryExtra?.queryJson ?? null,
     };
   }
 
@@ -386,8 +399,9 @@ class LuaScriptsPlugin implements Plugin {
     envJson: Record<string, unknown> | null = null,
     poolKey: string | null = null,
     cancelToken?: { canceled: boolean },
+    queryExtra?: { queryRaw?: unknown; queryJson?: Record<string, unknown> | null },
   ): Promise<unknown> {
-    const host = this.makeHost(ctx, mode, source, label, command, envJson, cancelToken);
+    const host = this.makeHost(ctx, mode, source, label, command, envJson, cancelToken, queryExtra);
     runtime.api = this.api;
     return callInScript(
       {
@@ -426,9 +440,13 @@ class LuaScriptsPlugin implements Plugin {
       const deferredFn = alarmData && typeof alarmData === "object" ? alarmData.__wox_deferred : undefined;
       if (typeof deferredFn === "string" && deferredFn && command) {
         const poolKey = this.resolvePoolKey(label, command);
+        const deferredQueryId = String(
+          (alarmArg as Record<string, unknown> | undefined)?.query_id ?? alarmData?.__wox_query_id ?? "",
+        );
         const ctxTable = {
           data: (alarmData?.data ?? {}) as Record<string, unknown>,
           alarm: alarmArg ?? {},
+          query: deferredQueryId ? { id: deferredQueryId } : {},
           command,
           action: deferredFn,
           label,
@@ -441,6 +459,8 @@ class LuaScriptsPlugin implements Plugin {
             this.budgetFor(cfg, 2000, this.metaFor(command), "action"),
             null,
             poolKey ?? null,
+            undefined,
+            { queryJson: deferredQueryId ? { id: deferredQueryId } : null },
           );
           await this.applyEffects(ctx, out, command);
           return out ?? {};
@@ -460,7 +480,7 @@ class LuaScriptsPlugin implements Plugin {
     const poolKey = this.resolvePoolKey(label, command);
     for (const target of targets) {
       try {
-        const budgetHook = (["query", "action", "tick", "alarm", "restore", "tool", "result_action"].includes(hook)
+        const budgetHook = (["query", "action", "tick", "alarm", "restore", "tool", "result_action", "widget", "lifecycle"].includes(hook)
           ? hook
           : undefined) as BudgetHook | undefined;
         return await this.callLua(ctx, "action", source, label, command, target, args, this.budgetFor(cfg, 2000, this.metaFor(command), budgetHook), null, poolKey ?? null);
@@ -594,6 +614,13 @@ class LuaScriptsPlugin implements Plugin {
         this.budgetFor(cfg, 2000, this.metaFor(command, String(payload.script_id ?? "") || null), "action"),
         envJson,
         poolKey ?? null,
+        undefined,
+        {
+          queryJson:
+            payload.query && typeof payload.query === "object" && !Array.isArray(payload.query)
+              ? (payload.query as Record<string, unknown>)
+              : null,
+        },
       );
       await this.applyEffects(ctx, out, command);
     } catch (err) {
@@ -615,6 +642,99 @@ class LuaScriptsPlugin implements Plugin {
       runHook: (ctx, source, label, command, hook, args) =>
         this.runHook(ctx, source, label, command, hook, args),
     };
+  }
+
+  /** Invocation for host-side result building (PushResults/update_result):
+   *  the running script's identity, boost matching a live query. */
+  private invocationForHost(host: HostContext): Invocation {
+    const script =
+      this.registry.scripts.find((s) => s.stem === host.label) ??
+      this.registry.scripts.find((s) => s.id === host.label);
+    const meta = this.metaFor(host.command, script?.id);
+    return {
+      source: host.source,
+      label: host.label,
+      scriptId: script?.id ?? "",
+      scriptDir: host.scriptDir,
+      command: host.command,
+      queryJson: (host.queryJson ?? {}) as Record<string, unknown>,
+      envJson: (host.envJson ?? {}) as Record<string, unknown>,
+      boostScore: 1_000_000,
+      poolKey: script && meta?.persist ? this.scriptPoolKey(script) : undefined,
+      registeredTriggers: new Set(this.registeredTriggers.keys()),
+    };
+  }
+
+  /** Minimal SDK Query rebuilt from queryJson when no raw Query is at hand
+   *  (actions/deferred handlers): PushResults correlates by Id. */
+  private synthesizeQuery(queryJson: Record<string, unknown> | null | undefined): Any {
+    const q = queryJson ?? {};
+    const env = (q.env ?? {}) as Record<string, unknown>;
+    const refs: Record<string, string> = {};
+    const rawRefs = (q.refinements ?? {}) as Record<string, unknown>;
+    for (const [k, v] of Object.entries(rawRefs)) {
+      refs[k] = Array.isArray(v) ? v.map(String).join(",") : String(v ?? "");
+    }
+    return {
+      Id: String(q.id ?? ""),
+      SessionId: String(q.session_id ?? ""),
+      Type: String(q.type ?? "input"),
+      RawQuery: String(q.raw_query ?? ""),
+      TriggerKeyword: String(q.trigger_keyword ?? ""),
+      Command: String(q.command ?? ""),
+      Search: String(q.search ?? ""),
+      Selection: { Type: "text", Text: "", FilePaths: [] },
+      Env: {
+        ActiveWindowTitle: String(env.active_window_title ?? ""),
+        ActiveWindowPid: Number(env.active_window_pid ?? 0),
+        ActiveWindowIcon: { ImageType: "emoji", ImageData: "" },
+        ActiveBrowserUrl: String(env.active_browser_url ?? ""),
+      },
+      Refinements: refs,
+      ContextData: q.context_data ?? {},
+    };
+  }
+
+  /** wox.push_results: stream result specs into the running query. */
+  private async pushResults(host: HostContext, specs: unknown): Promise<boolean> {
+    if (typeof this.api?.PushResults !== "function") return false;
+    const inv = this.invocationForHost(host);
+    const response = buildResponse(this.resultDeps(), inv, specs);
+    this.drainLint();
+    const rawQuery = host.queryRaw ?? this.synthesizeQuery(host.queryJson);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const r: any = await this.api.PushResults(host.ctx, rawQuery, response.Results ?? []);
+    this.drainLint();
+    return !(r === false || r?.Success === false);
+  }
+
+  /** wox.update_result with full spec conversion (icon/preview/tails/
+   *  payloads/drag/actions), replacing the legacy raw-field passthrough. */
+  private async updateResultFromSpec(host: HostContext, opts: Record<string, unknown>): Promise<boolean> {
+    if (typeof this.api?.UpdateResult !== "function") return false;
+    const inv = this.invocationForHost(host);
+    const updatable: Any = { Id: String(opts.id ?? "") };
+    if (opts.title !== undefined) updatable.Title = String(opts.title ?? "");
+    const subtitle = opts.subtitle ?? opts.sub_title;
+    if (subtitle !== undefined) updatable.SubTitle = String(subtitle ?? "");
+    if (opts.icon !== undefined) updatable.Icon = imageFromSpec(opts.icon, inv.scriptDir);
+    if (opts.preview !== undefined) updatable.Preview = previewFromSpec(opts.preview, inv.scriptDir);
+    if (opts.tails !== undefined) updatable.Tails = tailsFromArray(opts.tails, inv.scriptDir);
+    const payloads = payloadsFromSpec(opts.payloads);
+    if (payloads) updatable.Payloads = payloads;
+    const drag = dragFromSpec(opts.drag ?? opts.drag_data);
+    if (drag) updatable.DragData = drag;
+    if (Array.isArray(opts.actions)) {
+      const dummy = resultFromSpec(
+        this.resultDeps(), inv,
+        { title: String(opts.title ?? "update"), data: opts.data, actions: opts.actions },
+        0,
+      );
+      if (dummy) updatable.Actions = dummy.Actions;
+    }
+    await this.api.UpdateResult(host.ctx, updatable);
+    this.drainLint();
+    return true;
   }
 
   private builtinDeps(ctx: unknown): BuiltinDeps {
@@ -717,6 +837,7 @@ class LuaScriptsPlugin implements Plugin {
         envJson,
         poolKey ?? null,
         token,
+        { queryRaw: query, queryJson },
       );
       const response = buildResponse(this.resultDeps(), inv, out);
       this.lastQueryResults.set(tokenKey, response.Results ?? []);
@@ -747,7 +868,7 @@ class LuaScriptsPlugin implements Plugin {
     };
     const token = this.beginQueryToken("snippet|run");
     try {
-      const host = this.makeHost(ctx, "query", code, "snippet", "run", envJson, token);
+      const host = this.makeHost(ctx, "query", code, "snippet", "run", envJson, token, { queryRaw: query, queryJson });
       runtime.api = this.api;
       const out = await callSnippet(
         {
@@ -956,6 +1077,8 @@ class LuaScriptsPlugin implements Plugin {
     runtime.cacheDir = this.cacheDir;
     runtime.runHook = (source, label, command, hook, args, hctx) =>
       this.runHook(hctx, source, label, command, hook, args);
+    runtime.pushResultsImpl = async (host, specs) => this.pushResults(host, specs);
+    runtime.updateResultImpl = async (host, opts) => this.updateResultFromSpec(host, opts);
 
     initAlarms((alarm) => {
       void this.dispatchAlarm(ctx, alarm);
@@ -1061,6 +1184,8 @@ class LuaScriptsPlugin implements Plugin {
       });
     } catch { /* ignore */ }
 
+    await this.registerLifecycle(ctx);
+
     this.tickTimer = setInterval(() => {
       void this.runTick(ctx);
     }, 60_000);
@@ -1128,6 +1253,7 @@ class LuaScriptsPlugin implements Plugin {
       const ctxTable = {
         data: (payloadObj?.data ?? {}) as Record<string, unknown>,
         alarm: alarmJson,
+        query: parsed.query_id ? { id: String(parsed.query_id) } : {},
         command,
         action: deferredFn,
         label,
@@ -1210,6 +1336,349 @@ class LuaScriptsPlugin implements Plugin {
       }
     }
     await this.toast(ctx, `LuaScripts: on_result_action failed${lastErr ? `: ${lastErr}` : ""}`);
+  }
+
+  // -- lifecycle broadcasts + widgets -------------------------------------------
+
+  private hookFlag(meta: CommandMeta, hook: string): boolean {
+    return meta.hookNames.includes(hook) || meta.actionNames.includes(hook);
+  }
+
+  /** Invoke a plugin-level lifecycle hook wherever scripts define it:
+   *  top-level globals on every script, plus the named field/action on
+   *  every command that declares it. Errors are swallowed (best-effort). */
+  private async broadcastHook(ctx: unknown, hook: string, args: unknown[]): Promise<void> {
+    const cfg = await this.ensureRegistry(ctx);
+    for (const script of this.registry.scripts) {
+      if ((this.registry.globalHooks.get(script.stem) ?? []).includes(hook)) {
+        try {
+          await this.callLua(
+            ctx, "lifecycle", script.source, script.stem, "",
+            { kind: "global", field: hook }, args,
+            this.budgetFor(cfg, 2000, null, "lifecycle"), null,
+            this.resolvePoolKey(script.stem, "") ?? null,
+          );
+        } catch { /* best-effort */ }
+      }
+    }
+    for (const meta of this.registry.commands) {
+      if (!this.hookFlag(meta, hook)) continue;
+      const script = this.registry.scripts.find((s) => s.id === meta.scriptId);
+      if (!script) continue;
+      try {
+        await this.callLua(
+          ctx, "lifecycle", script.source, script.stem, meta.name,
+          { kind: "commandField", command: meta.name, field: hook }, args,
+          this.budgetFor(cfg, 2000, meta, "lifecycle"), null,
+          meta.persist ? this.scriptPoolKey(script) : null,
+        );
+      } catch { /* best-effort */ }
+    }
+    this.drainLint();
+  }
+
+  private async registerLifecycle(ctx: unknown): Promise<void> {
+    const reg = async (name: string, fn: Any) => {
+      try {
+        if (typeof this.api?.[name] === "function") await this.api[name](ctx, fn);
+      } catch { /* best-effort */ }
+    };
+    await reg("OnEnterPluginQuery", async (c: unknown) => { await this.broadcastHook(c, "on_enter_query", [{}]); });
+    await reg("OnLeavePluginQuery", async (c: unknown) => { await this.broadcastHook(c, "on_leave_query", [{}]); });
+    await reg("OnDeepLink", async (c: unknown, args: Any) => { await this.broadcastHook(c, "on_deep_link", [args ?? {}]); });
+    await reg("OnUnload", async (c: unknown) => {
+      await this.broadcastHook(c, "on_unload", [{}]);
+      if (this.tickTimer) clearInterval(this.tickTimer);
+    });
+    await reg("OnSubmit", async (c: unknown, actx: Any) => {
+      await this.broadcastHook(c, "on_submit", [{
+        values: actx?.Values ?? {},
+        result_id: String(actx?.ResultId ?? ""),
+        context_data: actx?.ContextData ?? {},
+      }]);
+    });
+    // OnDragOut takes an option object with the callback (SDK shape).
+    try {
+      if (typeof this.api?.OnDragOut === "function") {
+        await this.api.OnDragOut(ctx, {
+          Callback: async (c: unknown, ev: Any) => { await this.routeDragOut(c, ev); },
+        });
+      }
+    } catch { /* best-effort */ }
+    await reg("OnMRURestore", async (c: unknown, mru: Any) => this.routeMruRestore(c, mru));
+    await reg("OnGetDynamicSetting", async (c: unknown, key: unknown) => this.routeDynamicSetting(c, String(key ?? "")));
+  }
+
+  private async routeDragOut(ctx: unknown, ev: Any): Promise<void> {
+    const evJson = {
+      result_id: String(ev?.ResultId ?? ""),
+      files: (ev?.Files ?? []) as string[],
+      status: String(ev?.Status ?? ""),
+    };
+    await this.ensureRegistry(ctx);
+    // LuaScripts result ids look like `lua:<label>:<command>:<idx>`: route
+    // to the owning command when they parse, broadcast otherwise.
+    const m = /^lua:([^:]+):([^:]+):/.exec(evJson.result_id);
+    if (m) {
+      const script = this.registry.scripts.find((s) => s.stem === m[1]);
+      const meta = script
+        ? this.registry.commands.find((c) => c.name === m[2] && c.scriptId === script.id)
+        : undefined;
+      if (script && meta && this.hookFlag(meta, "on_drag_out")) {
+        const cfg = await this.getCfg(ctx);
+        try {
+          await this.callLua(
+            ctx, "lifecycle", script.source, script.stem, meta.name,
+            { kind: "commandField", command: meta.name, field: "on_drag_out" }, [evJson],
+            this.budgetFor(cfg, 2000, meta, "lifecycle"), null,
+            meta.persist ? this.scriptPoolKey(script) : null,
+          );
+        } catch { /* best-effort */ }
+        return;
+      }
+    }
+    await this.broadcastHook(ctx, "on_drag_out", [evJson]);
+  }
+
+  /** Deprecated SDK MRU callback bridged to on_mru_restore scripts (the
+   *  modern path is restoreQueryResult above, which stays primary). */
+  private async routeMruRestore(ctx: unknown, mru: Any): Promise<Any | null> {
+    const cfg = await this.ensureRegistry(ctx);
+    const icon = (mru?.Icon ?? {}) as Record<string, unknown>;
+    const req = {
+      plugin_id: String(mru?.PluginID ?? ""),
+      title: String(mru?.Title ?? ""),
+      subtitle: String(mru?.SubTitle ?? ""),
+      icon: { type: String(icon.ImageType ?? "emoji").toLowerCase(), data: String(icon.ImageData ?? "") },
+      context_data: mru?.ContextData ?? {},
+    };
+    const candidates: Array<{ script: DiscoveredScript; meta: CommandMeta | null }> = [];
+    for (const meta of this.registry.commands) {
+      if (!this.hookFlag(meta, "on_mru_restore")) continue;
+      const script = this.registry.scripts.find((s) => s.id === meta.scriptId);
+      if (script) candidates.push({ script, meta });
+    }
+    for (const script of this.registry.scripts) {
+      if ((this.registry.globalHooks.get(script.stem) ?? []).includes("on_mru_restore")) {
+        candidates.push({ script, meta: null });
+      }
+    }
+    for (const cand of candidates) {
+      try {
+        const out = await this.callLua(
+          ctx, "lifecycle", cand.script.source, cand.script.stem, cand.meta?.name ?? "",
+          cand.meta
+            ? { kind: "commandField", command: cand.meta.name, field: "on_mru_restore" }
+            : { kind: "global", field: "on_mru_restore" },
+          [req],
+          this.budgetFor(cfg, 2000, cand.meta, "lifecycle"), null,
+          cand.meta?.persist ? this.scriptPoolKey(cand.script) : (this.resolvePoolKey(cand.script.stem, "") ?? null),
+        );
+        if (out) {
+          const inv: Invocation = {
+            source: cand.script.source,
+            label: cand.script.stem,
+            scriptId: cand.script.id,
+            scriptDir: scriptDirOf(cand.script, this.dataDir),
+            command: cand.meta?.name ?? "",
+            queryJson: {},
+            envJson: {},
+            boostScore: 0,
+            poolKey: cand.meta?.persist ? this.scriptPoolKey(cand.script) : undefined,
+            registeredTriggers: new Set(this.registeredTriggers.keys()),
+          };
+          const response = buildResponse(this.resultDeps(), inv, out);
+          this.drainLint();
+          if (response.Results?.[0]) return response.Results[0];
+        }
+      } catch { /* try next candidate */ }
+    }
+    return null;
+  }
+
+  /** Dynamic setting definitions: the first on_get_dynamic_setting hook
+   *  returning a field spec (or a ready PascalCase definition) wins. */
+  private async routeDynamicSetting(ctx: unknown, key: string): Promise<Any> {
+    const cfg = await this.ensureRegistry(ctx);
+    const candidates: Array<{ script: DiscoveredScript; meta: CommandMeta | null }> = [];
+    for (const meta of this.registry.commands) {
+      if (!this.hookFlag(meta, "on_get_dynamic_setting")) continue;
+      const script = this.registry.scripts.find((s) => s.id === meta.scriptId);
+      if (script) candidates.push({ script, meta });
+    }
+    for (const script of this.registry.scripts) {
+      if ((this.registry.globalHooks.get(script.stem) ?? []).includes("on_get_dynamic_setting")) {
+        candidates.push({ script, meta: null });
+      }
+    }
+    for (const cand of candidates) {
+      try {
+        const out = await this.callLua(
+          ctx, "lifecycle", cand.script.source, cand.script.stem, cand.meta?.name ?? "",
+          cand.meta
+            ? { kind: "commandField", command: cand.meta.name, field: "on_get_dynamic_setting" }
+            : { kind: "global", field: "on_get_dynamic_setting" },
+          [key],
+          this.budgetFor(cfg, 2000, cand.meta, "lifecycle"), null,
+          cand.meta?.persist ? this.scriptPoolKey(cand.script) : (this.resolvePoolKey(cand.script.stem, "") ?? null),
+        );
+        if (out && typeof out === "object" && !Array.isArray(out)) {
+          const o = out as Record<string, unknown>;
+          if (typeof o.Type === "string" && o.Value && typeof o.Value === "object") return o;
+          const fields = formFields([o]);
+          if (fields[0]) return fields[0];
+        }
+      } catch { /* try next candidate */ }
+    }
+    return { Type: "textbox", Value: { Key: key, Label: key, DefaultValue: "", MaxLines: 1, Validators: [] } };
+  }
+
+  /** Generic plugin.json widget slots -> the template they serve. Core only
+   *  instantiates widgets declared statically in plugin.json, so LuaScripts
+   *  declares one generic slot per template; the instance's `script`
+   *  setting (falling back to a spec `widgets` declaration with a matching
+   *  template) routes snapshots to the owning script. */
+  private static SLOT_TEMPLATES: Record<string, string> = {
+    "lua-stats": "stats",
+    "lua-gauges": "gauges",
+    "lua-charts": "charts",
+    "lua-list": "list",
+    "lua-status": "status",
+    "lua-timer": "timer",
+    "lua-media": "media",
+  };
+
+  private widgetOwner(inst: Any): { script: DiscoveredScript; meta: CommandMeta | null; declaredId: string } | null {
+    const settings = (inst?.Settings ?? {}) as Record<string, unknown>;
+    const bySetting = String(settings.script ?? "").trim();
+    if (bySetting) {
+      const found = findCommand(this.registry, bySetting);
+      if (found) {
+        const declared = found.meta.widgetDecls.find((d) => d.Template === LuaScriptsPlugin.SLOT_TEMPLATES[String(inst.WidgetId ?? "")]);
+        return { script: found.script, meta: found.meta, declaredId: String(declared?.Id ?? "") };
+      }
+      const script = this.registry.scripts.find((s) => s.stem === bySetting.replace(/\.lua$/i, ""));
+      if (script) {
+        const meta =
+          this.registry.commands.find((c) => c.scriptId === script.id && this.hookFlag(c, "on_widget_snapshot")) ??
+          this.registry.commands.find((c) => c.scriptId === script.id) ??
+          null;
+        return { script, meta, declaredId: "" };
+      }
+    }
+    const declaredBySetting = String(settings.id ?? "").trim();
+    if (declaredBySetting) {
+      for (const meta of this.registry.commands) {
+        if (!meta.widgetDecls.some((d) => d.Id === declaredBySetting)) continue;
+        if (!this.hookFlag(meta, "on_widget_snapshot")) continue;
+        const script = this.registry.scripts.find((s) => s.id === meta.scriptId);
+        if (script) return { script, meta, declaredId: declaredBySetting };
+      }
+    }
+    // Direct script declaration id (also matches plugin.json slots whose
+    // template a script declares, first candidate wins).
+    const widgetId = String(inst?.WidgetId ?? "");
+    for (const meta of this.registry.commands) {
+      const exact = meta.widgetDecls.find((d) => d.Id === widgetId);
+      if (exact && this.hookFlag(meta, "on_widget_snapshot")) {
+        const script = this.registry.scripts.find((s) => s.id === meta.scriptId);
+        if (script) return { script, meta, declaredId: widgetId };
+      }
+    }
+    const template = LuaScriptsPlugin.SLOT_TEMPLATES[widgetId];
+    if (template) {
+      for (const meta of this.registry.commands) {
+        const decl = meta.widgetDecls.find((d) => d.Template === template);
+        if (decl && this.hookFlag(meta, "on_widget_snapshot")) {
+          const script = this.registry.scripts.find((s) => s.id === meta.scriptId);
+          if (script) return { script, meta, declaredId: String(decl.Id) };
+        }
+      }
+    }
+    for (const script of this.registry.scripts) {
+      if ((this.registry.globalHooks.get(script.stem) ?? []).includes("on_widget_snapshot")) {
+        return { script, meta: null, declaredId: "" };
+      }
+    }
+    return null;
+  }
+
+  private widgetRequestJson(inst: Any, declaredId: string, reason?: string, actionId?: string): Record<string, unknown> {
+    return {
+      instance_id: String(inst?.InstanceId ?? ""),
+      widget_id: String(inst?.WidgetId ?? ""),
+      declared_id: declaredId,
+      width: typeof inst?.Width === "number" ? inst.Width : 0,
+      settings: (inst?.Settings ?? {}) as Record<string, unknown>,
+      ...(reason !== undefined ? { reason } : {}),
+      ...(actionId !== undefined ? { action_id: actionId } : {}),
+    };
+  }
+
+  async getWidgetSnapshots(ctx: unknown, option: Any): Promise<Any> {
+    const instances = (option?.Instances ?? []) as Any[];
+    try {
+      const cfg = await this.ensureRegistry(ctx);
+      const snapshots: Any[] = [];
+      for (const inst of instances) {
+        const instanceId = String(inst?.InstanceId ?? "");
+        const owner = this.widgetOwner(inst);
+        if (!owner) {
+          snapshots.push({
+            InstanceId: instanceId,
+            Error: `no Lua widget script handles '${String(inst?.WidgetId ?? "")}' (set the widget's Script setting, or declare widgets = {{…}} with on_widget_snapshot)`,
+          });
+          continue;
+        }
+        try {
+          const out = await this.callLua(
+            ctx, "widget", owner.script.source, owner.script.stem, owner.meta?.name ?? "",
+            owner.meta
+              ? { kind: "commandField", command: owner.meta.name, field: "on_widget_snapshot" }
+              : { kind: "global", field: "on_widget_snapshot" },
+            [this.widgetRequestJson(inst, owner.declaredId, String(option?.Reason ?? ""))],
+            this.budgetFor(cfg, 2000, owner.meta, "widget"), null,
+            owner.meta?.persist ? this.scriptPoolKey(owner.script) : (this.resolvePoolKey(owner.script.stem, owner.meta?.name ?? "") ?? null),
+          );
+          snapshots.push(widgetSnapshotFromSpec(out, instanceId));
+        } catch (e) {
+          snapshots.push({ InstanceId: instanceId, Error: String(e) });
+        }
+      }
+      this.drainLint();
+      return { Snapshots: snapshots };
+    } catch (e) {
+      return { Snapshots: instances.map((i) => ({ InstanceId: String(i?.InstanceId ?? ""), Error: String(e) })) };
+    }
+  }
+
+  async runWidgetAction(ctx: unknown, option: Any): Promise<Any> {
+    try {
+      const cfg = await this.ensureRegistry(ctx);
+      const owner = this.widgetOwner(option);
+      if (!owner) return { Success: false };
+      const hookName = "on_widget_action";
+      const hasHook = owner.meta
+        ? this.hookFlag(owner.meta, hookName)
+        : (this.registry.globalHooks.get(owner.script.stem) ?? []).includes(hookName);
+      if (!hasHook) return { Success: false };
+      const out = await this.callLua(
+        ctx, "widget", owner.script.source, owner.script.stem, owner.meta?.name ?? "",
+        owner.meta
+          ? { kind: "commandField", command: owner.meta.name, field: hookName }
+          : { kind: "global", field: hookName },
+        [this.widgetRequestJson(option, owner.declaredId, undefined, String(option?.ActionId ?? ""))],
+        this.budgetFor(cfg, 2000, owner.meta, "widget"), null,
+        owner.meta?.persist ? this.scriptPoolKey(owner.script) : (this.resolvePoolKey(owner.script.stem, owner.meta?.name ?? "") ?? null),
+      );
+      if (out === false) return { Success: false };
+      if (out && typeof out === "object" && !Array.isArray(out) && "success" in (out as Record<string, unknown>)) {
+        return { Success: (out as Record<string, unknown>).success !== false };
+      }
+      return { Success: true };
+    } catch {
+      return { Success: false };
+    }
   }
 
   async query(ctx: unknown, query: Any): Promise<Any> {
