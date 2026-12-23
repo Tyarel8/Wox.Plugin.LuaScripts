@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { spawn } from "child_process";
 import type { CommandMeta, DiscoveredScript, Registry } from "./discover";
-import { scriptDirOf, visibleInListing } from "./discover";
+import { EXAMPLE_STEMS, scriptDirOf, visibleInListing } from "./discover";
 import type { PluginSettings } from "./settings";
 import { runtime } from "./wox";
 import { normalizeHotkey as normalizeHotkeyImpl } from "./hotkey";
@@ -1173,6 +1173,8 @@ function commandResult(
   ];
   if (script.id.startsWith("data:")) {
     actions.push(editScriptAction(deps, script));
+    const removeExample = removeExampleScriptAction(deps, script);
+    if (removeExample) actions.push(removeExample);
   } else if (cfg.scriptsDir) {
     const dir = cfg.scriptsDir;
     actions.push({
@@ -1327,6 +1329,42 @@ export function editScriptAction(deps: BuiltinDeps, script: DiscoveredScript): A
   };
 }
 
+/** "Remove example script" action for a Wox-managed script that is still
+ *  an untouched seeded example (stem matches and content is identical to
+ *  the shipped example). A modified example is the user's own script by
+ *  then, so it gets no remove action. Deleting goes through onSaved (the
+ *  next query rescans) and jumps back to `lua list` so the row is gone
+ *  immediately. */
+export function removeExampleScriptAction(deps: BuiltinDeps, script: DiscoveredScript): Any | null {
+  if (!(EXAMPLE_STEMS as readonly string[]).includes(script.stem)) return null;
+  const relPath = script.id.startsWith("data:") ? script.id.slice("data:".length) : "";
+  if (!relPath.startsWith("scripts/")) return null;
+  try {
+    const shipped = fs.readFileSync(path.join(deps.pluginDir, "examples", `${script.stem}.lua`), "utf-8");
+    if (shipped !== script.source) return null;
+  } catch { /* shipped example unavailable in this package; stem match suffices */ }
+  const full = path.join(deps.dataDir, relPath);
+  return {
+    Id: "remove_example_script",
+    Type: "execute",
+    Name: "Remove example script",
+    PreventHideAfterAction: true,
+    Action: async (ctx: unknown) => {
+      try {
+        fs.unlinkSync(full);
+        await deps.api.ShowToastMsg(ctx, { Message: `Removed example script ${script.stem}.lua` });
+      } catch (e) {
+        await deps.api.ShowToastMsg(ctx, { Message: `Could not remove example script: ${String(e)}` });
+        return;
+      }
+      await deps.onSaved();
+      try {
+        await deps.api.ChangeQuery(ctx, { QueryType: "input", QueryText: "lua list" });
+      } catch { /* ignore */ }
+    },
+  };
+}
+
 export function newScriptResult(deps: BuiltinDeps, initialName: string): Any {
   return {
     Title: "New Lua script",
@@ -1388,7 +1426,7 @@ export function setupResults(deps: BuiltinDeps, cfg: PluginSettings): Any[] {
           PreventHideAfterAction: true,
           Action: async (ctx: unknown) => {
             let wrote = 0;
-            for (const stem of ["hello", "github", "calc"]) {
+            for (const stem of EXAMPLE_STEMS) {
               try {
                 const src = fs.readFileSync(path.join(deps.pluginDir, "examples", `${stem}.lua`), "utf-8");
                 const dir = path.join(deps.dataDir, "scripts");

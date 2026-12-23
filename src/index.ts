@@ -143,7 +143,12 @@ class LuaScriptsPlugin implements Plugin {
       platform: this.platform,
       dataDir: this.dataDir,
       cacheDir: this.cacheDir,
-      prev: this.registry.scannedAtMs > 0 ? this.registry : null,
+      // A forced rescan (lua reload) re-registers every script instead of
+      // reusing fingerprint-cached metadata, so specs whose fields are
+      // computed from external state at load time (e.g. `hidden` when an
+      // external app is missing) refresh too. The throttled auto-rescan
+      // keeps the cache so unchanged scripts stay cheap.
+      prev: force || this.registry.scannedAtMs <= 0 ? null : this.registry,
     });
     // Keep runtime trigger keywords for global commands in sync, so bare
     // `<command> …` queries arrive directed (non-global) and keep their
